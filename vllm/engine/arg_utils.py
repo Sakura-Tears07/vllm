@@ -1148,7 +1148,8 @@ class EngineArgs:
             "--cudagraph-capture-sizes", **compilation_kwargs["cudagraph_capture_sizes"]
         )
         compilation_group.add_argument(
-            "--vit-cudagraph-capture-sizes", **compilation_kwargs["vit_cudagraph_capture_sizes"]
+            "--vit-cudagraph-capture-sizes",
+            **compilation_kwargs["vit_cudagraph_capture_sizes"],
         )
         compilation_group.add_argument(
             "--max-cudagraph-capture-size",
@@ -1748,15 +1749,17 @@ class EngineArgs:
                     "cudagraph_capture_sizes are mutually exclusive"
                 )
             compilation_config.cudagraph_capture_sizes = self.cudagraph_capture_sizes
-        
+
         if self.vit_cudagraph_capture_sizes is not None:
             if compilation_config.vit_cudagraph_capture_sizes is not None:
                 raise ValueError(
                     "vit_cudagraph_capture_sizes and compilation_config."
                     "vit_cudagraph_capture_sizes are mutually exclusive"
                 )
-            compilation_config.vit_cudagraph_capture_sizes = self.vit_cudagraph_capture_sizes
-            
+            compilation_config.vit_cudagraph_capture_sizes = (
+                self.vit_cudagraph_capture_sizes
+            )
+
         if self.max_cudagraph_capture_size is not None:
             if compilation_config.max_cudagraph_capture_size is not None:
                 raise ValueError(
