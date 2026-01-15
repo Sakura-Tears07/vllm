@@ -153,7 +153,7 @@ def test_tp2_attn_quant_allreduce_rmsnorm(
 )
 @pytest.mark.parametrize("inductor_graph_partition", [True, False])
 @pytest.mark.skipif(
-    not current_platform.is_cuda(),
+    not current_platform.is_cuda() and not current_platform.is_xpu() ,
     reason="sequence parallel only tested on CUDA",
 )
 def test_tp2_attn_quant_async_tp(

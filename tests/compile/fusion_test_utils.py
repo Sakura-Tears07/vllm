@@ -49,7 +49,7 @@ MODELS_FP4: list[ModelBackendTestCase] = []
 MODELS: list[ModelBackendTestCase] = []  # tp-only (unquantized)
 MODELS_GROUP_FP8: list[ModelBackendTestCase] = []
 
-if current_platform.is_cuda():
+if current_platform.is_cuda() or current_platform.is_xpu():
     MODELS_FP8 = [
         ModelBackendTestCase(
             # Use smaller model for L40s in CI
