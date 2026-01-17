@@ -28,6 +28,7 @@ logger = init_logger(__name__)
 
 class UnquantizedMoeBackend(Enum):
     FLASHINFER_CUTLASS = "FlashInfer CUTLASS"
+    SONIC = "Sonic MoE"
     AITER = "ROCm AITER"
     TRITON = "TRITON"
     CPU = "CPU"
@@ -50,16 +51,43 @@ UNSUPPORTED_BACKEND = [
 def select_unquantized_moe_backend(
     use_ep: bool,
     use_dp: bool,
+    is_act_and_mul: bool,
+    has_bias: bool,
 ) -> UnquantizedMoeBackend:
     """
-    Select the primary FP8 MoE backend
+    Select the primary unquantized MoE backend
     Note: Shape-specific fallbacks may still occur at runtime.
     """
 
     def _make_log_backend(backend: UnquantizedMoeBackend):
         return f"Using {backend.value} backend for Unquantized MoE"
 
+    backend = UnquantizedMoeBackend.TRITON
     rocm_aiter_moe_enabled = rocm_aiter_ops.is_fused_moe_enabled()
+    sonic_requested = envs.VLLM_USE_SONIC_MOE
+    sonic_supported = False
+    if sonic_requested:
+        from vllm.model_executor.layers.fused_moe.sonic_moe import (
+            is_sonic_moe_supported,
+        )
+
+        sonic_supported = is_sonic_moe_supported()
+    sonic_enabled = (
+        sonic_supported
+        and sonic_requested
+        and is_act_and_mul
+        and not has_bias
+        and not use_ep
+    )
+    if sonic_requested and sonic_supported and not sonic_enabled:
+        if use_ep:
+            logger.debug_once(
+                "Sonic MoE disabled because expert parallelism is enabled."
+            )
+        elif has_bias:
+            logger.debug_once("Sonic MoE disabled because MoE biases are enabled.")
+        elif not is_act_and_mul:
+            logger.debug_once("Sonic MoE disabled because is_act_and_mul is False.")
 
     # FlashInfer CUTLASS MoE is only supported on Hopper and later GPUS
     flashinfer_cutlass_moe_enabled = (
@@ -77,6 +105,8 @@ def select_unquantized_moe_backend(
     if current_platform.is_cuda():
         if flashinfer_cutlass_moe_enabled:
             backend = UnquantizedMoeBackend.FLASHINFER_CUTLASS
+        elif sonic_enabled:
+            backend = UnquantizedMoeBackend.SONIC
         else:
             if use_ep and (not use_dp):
                 logger.info_once(
@@ -118,6 +148,12 @@ def convert_to_unquantized_kernel_format(
     elif unquantized_backend == UnquantizedMoeBackend.FLASHINFER_CUTLASS:
         # Swap halves to arrange as [w3; w1] (kernel expectation)
         w13_weight = swap_w13_to_w31(layer.w13_weight.data)
+    elif unquantized_backend == UnquantizedMoeBackend.SONIC:
+        from vllm.model_executor.layers.fused_moe.sonic_moe import (
+            permute_weights_for_sonic,
+        )
+
+        w13_weight = permute_weights_for_sonic(layer.w13_weight.data)
 
     return w13_weight, w2_weight
 
@@ -166,4 +202,16 @@ def make_unquantized_moe_kernel(
             MoEPrepareAndFinalizeNoEP(),
             TritonExperts(quant_config),
         )
+    elif backend == UnquantizedMoeBackend.SONIC:
+        from vllm.model_executor.layers.fused_moe.sonic_moe import SonicMoeExperts
+
+        kernel = mk.FusedMoEModularKernel(
+            MoEPrepareAndFinalizeNoEP(),
+            SonicMoeExperts(
+                out_dtype=layer.params_dtype,
+                quant_config=quant_config,
+                weights_prepermuted=True,
+            ),
+        )
+        use_inplace = False
     return kernel, use_inplace
