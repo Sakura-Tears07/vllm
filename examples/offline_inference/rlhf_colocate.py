@@ -43,6 +43,7 @@ from vllm.platforms import current_platform
 
 DEVICE = current_platform.device_type
 
+
 class MyLLM(LLM):
     """Configure the vLLM worker for Ray placement group execution.
 
