@@ -155,7 +155,7 @@ def move_to_buffer(
     old_indices: np.ndarray,
     new_indices: np.ndarray,
     expert_weights: Iterable[torch.Tensor],
-    expert_weights_buffer: Sequence[torch.Tensor],
+    expert_weights_buffers: Sequence[torch.Tensor],
     cuda_stream: torch.cuda.Stream | torch.xpu.Stream | None,
     ep_group: ProcessGroup,
 ) -> MoveToBufferResult:
