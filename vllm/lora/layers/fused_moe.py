@@ -56,6 +56,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         # since there's only up_proj (w1), not gate_proj + up_proj (w1 + w3)
         self._w13_slices = 2 if base_layer.moe_config.is_act_and_mul else 1
         self._inject_lora_into_fused_moe()
+        self._one = torch.tensor([1], dtype=torch.int, device=self.device)
 
     def _normalize_keys(self, config: dict[str, int | None]) -> dict[str, int | None]:
         normalized_config = {}
@@ -388,7 +389,6 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         """Initializes lora matrices."""
         self.max_loras = lora_config.max_loras
         self.fully_sharded = lora_config.fully_sharded_loras
-
         self.adapter_enabled = torch.tensor(
             [0] * (max_loras + 1), dtype=torch.int, device=self.device
         )
@@ -484,12 +484,12 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
     def reset_lora(self, index: int):
         """Resets the lora weights at index back to 0."""
         for pos in range(self._w13_slices):
-            self.w13_lora_a_stacked[pos][index] = 0
-            self.w13_lora_b_stacked[pos][index] = 0
+            self.w13_lora_a_stacked[pos][index].zero_()
+            self.w13_lora_b_stacked[pos][index].zero_()
 
-        self.w2_lora_a_stacked[0][index] = 0
-        self.w2_lora_b_stacked[0][index] = 0
-        self.adapter_enabled[index] = 0
+        self.w2_lora_a_stacked[0][index].zero_()
+        self.w2_lora_b_stacked[0][index].zero_()
+        self.adapter_enabled[index : index + 1].zero_()
 
     #
 
@@ -505,19 +505,18 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         assert isinstance(lora_b, list)
 
         self.reset_lora(index)
-        self.adapter_enabled[index] = 1
+        self.adapter_enabled[index : index + 1].copy_(self._one, non_blocking=True)
 
         num_experts = self.w13_lora_a_stacked[0].shape[1]
-
         w1_lora_a, w2_lora_a, w3_lora_a = lora_a
         w1_lora_b, w2_lora_b, w3_lora_b = lora_b
+
         assert (
             num_experts
             == w1_lora_a.shape[0]
             == w2_lora_a.shape[0]
             == w3_lora_a.shape[0]
         )
-
         slliced_w1_lora_a = self._slice_w13_a(w1_lora_a)
         slliced_w1_lora_b = self._slice_w13_b(w1_lora_b)
 
@@ -554,6 +553,8 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         ].copy_(sliced_w2_lora_b, non_blocking=True)
 
     def forward(self, *args, **kwargs):
+        # synchronizing lora load
+        self._sync_lora_loads()
         return self.base_layer.forward(*args, **kwargs)
 
     def maybe_all_reduce_tensor_model_parallel(self, *args, **kwargs):
@@ -631,7 +632,6 @@ class FusedMoE3DWithLoRA(FusedMoEWithLoRA):
         self._base_model = model_config.architectures[0]
         self.max_loras = lora_config.max_loras
         self.fully_sharded = lora_config.fully_sharded_loras
-
         self.adapter_enabled = torch.tensor(
             [0] * (max_loras + 1), dtype=torch.int, device=self.device
         )
@@ -681,7 +681,7 @@ class FusedMoE3DWithLoRA(FusedMoEWithLoRA):
         assert len(lora_a) == len(lora_b) == 2
 
         self.reset_lora(index)
-        self.adapter_enabled[index] = 1
+        self.adapter_enabled[index : index + 1].copy_(self._one, non_blocking=True)
 
         w13_lora_a, w2_lora_a = lora_a
         w13_lora_b, w2_lora_b = lora_b

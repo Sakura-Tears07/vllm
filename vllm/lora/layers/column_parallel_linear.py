@@ -130,6 +130,9 @@ class ColumnParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
             - output
             - bias
         """
+        # synchronizing lora load
+        self._sync_lora_loads()
+
         bias = self.base_layer.bias if not self.base_layer.skip_bias_add else None
 
         # Matrix multiply.
@@ -203,6 +206,7 @@ class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
         The main reason for overriding this function is to enhance  code
         maintainability.
         """
+
         self.lora_config = lora_config
 
         lora_a_output_size_per_partition = (
