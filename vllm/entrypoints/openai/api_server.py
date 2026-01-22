@@ -73,7 +73,6 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.network_utils import is_valid_ipv6_address
 from vllm.utils.system_utils import decorate_logs, set_ulimit
-from vllm.v1.metrics.prometheus import get_server_draining_gauge
 from vllm.version import __version__ as VLLM_VERSION
 
 prometheus_multiproc_dir: tempfile.TemporaryDirectory
@@ -658,14 +657,6 @@ async def init_app_state(
     state.log_stats = not args.disable_log_stats
     state.vllm_config = vllm_config
     state.args = args
-
-    # initialize draining metric to 0 so it's scrapeable from startup
-    served_name = engine_client.model_config.served_model_name
-    if isinstance(served_name, list):
-        draining_model_name = served_name[0] if served_name else "unknown"
-    else:
-        draining_model_name = served_name or "unknown"
-    get_server_draining_gauge(draining_model_name)
 
     supported_tasks = await engine_client.get_supported_tasks()
     logger.info("Supported tasks: %s", supported_tasks)
