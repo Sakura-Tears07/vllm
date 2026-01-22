@@ -11,6 +11,7 @@ from typing import Any, Literal
 import ijson
 import regex as re
 from jinja2 import Template
+from mistral_common.tokens.tokenizers.base import TokenizerVersion
 from pydantic import Field
 
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -50,18 +51,30 @@ body: content | fcalls
 body: content | (content? fcalls)
 {% endif -%}
 {% elif mode == "required" -%}
-body: fcalls
+body: content? fcalls
 {% elif mode == "none" -%}
 body: content
 {% endif -%}
 fcalls: {{ fcall }}
 {% if tokenizer_version < 7 -%}
-content: /(.|\\n)+/
+content: /(.|\n)+/
 {% else -%}
-content: (/(.|\\n)+/)+
+content: (/(.|\n)+/)+
 {% endif -%}
+SAFE_WS: /[ \t\r\n]+/"""
 
-SAFE_WS: /[ \\t\\r\\n]+/"""
+THINK_LARK_GRAMMAR = r"""start: body
+{% if mode == "auto" -%}
+body: think? (content | fcalls)
+{% elif mode == "required" -%}
+body: think? fcalls
+{% elif mode == "none" -%}
+body: think? content
+{% endif -%}
+think: <THINK> content </THINK>
+fcalls: content? {{ fcall }}
+content: (/(.|\n)+/)+
+SAFE_WS: /[ \t\r\n]+/"""
 
 
 class StreamingState(Enum):
@@ -204,9 +217,10 @@ class MistralGrammarFactory:
 
     def get_lark_from_jinja(
         self,
-        mode: Literal["auto", "required", "none"] = "auto",
-        tools: list[ChatCompletionToolsParam] | None = None,
-        parallel_tool_calls: bool = True,
+        mode: Literal["auto", "required", "none"],
+        tools: list[ChatCompletionToolsParam] | None,
+        reasoning: bool,
+        parallel_tool_calls: bool,
     ) -> str:
         """Renders a lark grammar from a jinja template.
 
@@ -220,7 +234,11 @@ class MistralGrammarFactory:
             tools: The available tools.
             parallel_tool_calls: Whether parallel tool calls are allowed.
         """
-        jinjer_template = Template(BASE_LARK_GRAMMAR)
+        jinjer_template = Template(
+            BASE_LARK_GRAMMAR
+            if self._tokenizer.version < TokenizerVersion.v13 or not reasoning
+            else THINK_LARK_GRAMMAR
+        )
         lark_grammar = jinjer_template.render(
             tokenizer_version=self._tokenizer.version._version_num,
             mode=mode,
@@ -260,7 +278,7 @@ class MistralToolParser(ToolParser):
     Used when `--enable-auto-tool-choice --tool-call-parser mistral` are all set
     """
 
-    def __init__(self, tokenizer: TokenizerLike):
+    def __init__(self, tokenizer: TokenizerLike, reasoning: bool = False):
         super().__init__(tokenizer)
 
         if not isinstance(self.model_tokenizer, MistralTokenizer):
@@ -292,6 +310,17 @@ class MistralToolParser(ToolParser):
                 "the tokenizer!"
             )
         self.grammar_factory = MistralGrammarFactory(tokenizer)
+        self._reasoning = reasoning
+
+    @property
+    def reasoning(self) -> bool:
+        return self._reasoning
+
+    @reasoning.setter
+    def reasoning(self, reasoning: bool) -> None:
+        if not isinstance(reasoning, bool):
+            raise ValueError(f"reasoning should be a boolean, got {reasoning=}.")
+        self._reasoning = reasoning
 
     def adjust_request(self, request: ChatCompletionRequest) -> ChatCompletionRequest:
         if not request.tools:
@@ -325,6 +354,7 @@ class MistralToolParser(ToolParser):
         lark_grammar = self.grammar_factory.get_lark_from_jinja(
             mode=mode,
             tools=selected_tools,
+            reasoning=self.reasoning,
             parallel_tool_calls=True,
         )
         if isinstance(request, ChatCompletionRequest):
