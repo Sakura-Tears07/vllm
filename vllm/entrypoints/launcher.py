@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import contextlib
 import signal
 import socket
+import time
 from http import HTTPStatus
 from typing import Any
 
@@ -16,6 +18,8 @@ from vllm.entrypoints.constants import (
     H11_MAX_HEADER_COUNT_DEFAULT,
     H11_MAX_INCOMPLETE_EVENT_SIZE_DEFAULT,
 )
+from vllm.entrypoints.openai.cli_args import FrontendArgs
+from vllm.entrypoints.serve.middleware import set_rejecting_requests
 from vllm.entrypoints.ssl import SSLCertRefresher
 from vllm.logger import init_logger
 from vllm.utils.network_utils import find_process_using_port
@@ -57,17 +61,24 @@ async def serve_http(
     if h11_max_header_count is None:
         h11_max_header_count = H11_MAX_HEADER_COUNT_DEFAULT
 
+    args = getattr(app.state, "args", None)
+    engine_client: EngineClient = app.state.engine_client
+    enable_graceful = (
+        args is not None and getattr(args, "shutdown_mode", "immediate") == "drain"
+    )
+
     config = uvicorn.Config(app, **uvicorn_kwargs)
-    # Set header limits
     config.h11_max_incomplete_event_size = h11_max_incomplete_event_size
     config.h11_max_header_count = h11_max_header_count
+    if enable_graceful:
+        config.install_signal_handlers = False
     config.load()
     server = uvicorn.Server(config)
     _add_shutdown_handlers(app, server)
 
     loop = asyncio.get_running_loop()
 
-    watchdog_task = loop.create_task(watchdog_loop(server, app.state.engine_client))
+    watchdog_task = loop.create_task(watchdog_loop(server, engine_client))
     server_task = loop.create_task(server.serve(sockets=[sock] if sock else None))
 
     ssl_cert_refresher = (
@@ -81,6 +92,58 @@ async def serve_http(
         )
     )
 
+    async def graceful_drain() -> None:
+        """Perform graceful drain before shutdown."""
+        drain_timeout = getattr(
+            args, "shutdown_drain_timeout", FrontendArgs.shutdown_drain_timeout
+        )
+
+        inflight_count = engine_client.get_num_unfinished_requests()
+        logger.info(
+            "Graceful shutdown: draining %d in-flight requests",
+            inflight_count,
+        )
+
+        set_rejecting_requests(True)
+
+        start_time = time.monotonic()
+        try:
+            # send graceful shutdown to engines via IPC
+            core = getattr(engine_client, "engine_core", None)
+            if core is not None and hasattr(core, "_send_graceful_shutdown_to_engines"):
+                core._send_graceful_shutdown_to_engines()
+
+                # wait for ready_to_exit event (set when engines finish draining)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        asyncio.to_thread(
+                            core.resources.ready_to_exit_event.wait, drain_timeout
+                        ),
+                        timeout=drain_timeout + 1,
+                    )
+
+                elapsed = time.monotonic() - start_time
+                if core.resources.ready_to_exit_event.is_set():
+                    logger.info(
+                        "Graceful shutdown: drain complete in %.1fs",
+                        elapsed,
+                    )
+                elif core.resources.engine_dead:
+                    logger.warning("Graceful shutdown: engine died during drain")
+                else:
+                    remaining = engine_client.get_num_unfinished_requests()
+                    logger.warning(
+                        "Graceful shutdown: drain timed out after %.1fs, "
+                        "%d requests remaining, proceeding with shutdown",
+                        elapsed,
+                        remaining,
+                    )
+            else:
+                # fallback for non-MP clients
+                logger.info("Graceful shutdown: no engine core, proceeding")
+        except Exception as e:
+            logger.warning("Graceful shutdown: drain failed: %s", e)
+
     def signal_handler() -> None:
         # prevents the uvicorn signal handler to exit early
         server_task.cancel()
@@ -88,11 +151,48 @@ async def serve_http(
         if ssl_cert_refresher:
             ssl_cert_refresher.stop()
 
+    async def graceful_signal_handler() -> None:
+        """Async wrapper for graceful shutdown."""
+        try:
+            await graceful_drain()
+        except asyncio.CancelledError:
+            logger.info("Graceful drain cancelled, proceeding with immediate shutdown")
+        signal_handler()
+
+    shutting_down = False
+    graceful_task: asyncio.Task | None = None
+
+    def on_signal() -> None:
+        """Signal callback that spawns the graceful shutdown task."""
+        nonlocal shutting_down, graceful_task
+        if shutting_down:
+            if graceful_task is not None and not graceful_task.done():
+                logger.warning("Received second signal, forcing immediate shutdown")
+                graceful_task.cancel()
+            return
+        shutting_down = True
+
+        if enable_graceful:
+            # reset should_exit to keep uvicorn's serve loop running during drain
+            server.should_exit = False
+
+            drain_timeout = getattr(
+                args, "shutdown_drain_timeout", FrontendArgs.shutdown_drain_timeout
+            )
+            logger.info(
+                "Graceful shutdown initiated (timeout: %ds). "
+                "Send SIGTERM again to force immediate shutdown.",
+                drain_timeout,
+            )
+            graceful_task = loop.create_task(graceful_signal_handler())
+        else:
+            signal_handler()
+
     async def dummy_shutdown() -> None:
         pass
 
-    loop.add_signal_handler(signal.SIGINT, signal_handler)
-    loop.add_signal_handler(signal.SIGTERM, signal_handler)
+    loop.add_signal_handler(signal.SIGINT, on_signal)
+    loop.add_signal_handler(signal.SIGTERM, on_signal)
 
     try:
         await server_task

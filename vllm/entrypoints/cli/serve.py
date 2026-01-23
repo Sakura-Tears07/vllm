@@ -246,7 +246,11 @@ def run_multi_api_server(args: argparse.Namespace):
     api_server_manager: APIServerProcessManager | None = None
 
     with launch_core_engines(
-        vllm_config, executor_class, log_stats, num_api_servers
+        vllm_config,
+        executor_class,
+        log_stats,
+        num_api_servers,
+        enable_graceful_shutdown=args.shutdown_mode == "drain",
     ) as (local_engine_manager, coordinator, addresses):
         # Construct common args for the APIServerProcessManager up-front.
         api_server_manager_kwargs = dict(

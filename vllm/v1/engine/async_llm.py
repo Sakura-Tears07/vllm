@@ -613,6 +613,20 @@ class AsyncLLM(EngineClient):
         async with self._pause_cond:
             return self._paused
 
+    async def _has_pending_kv_transfers(self) -> bool:
+        """Check if there are pending async KV transfers in the engine."""
+        return await self.engine_core.has_pending_kv_transfers_async()
+
+    async def wait_for_kv_transfers_complete(self, poll_interval: float = 0.1) -> None:
+        """Wait until all pending KV transfers complete."""
+        while await self._has_pending_kv_transfers():
+            logger.info_once("Waiting for pending KV transfers to complete")
+            await asyncio.sleep(poll_interval)
+
+    def get_num_unfinished_requests(self) -> int:
+        """Return the number of in-flight requests."""
+        return self.output_processor.get_num_unfinished_requests()
+
     async def encode(
         self,
         prompt: PromptType,
