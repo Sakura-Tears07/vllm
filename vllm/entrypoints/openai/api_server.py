@@ -55,7 +55,7 @@ from vllm.entrypoints.openai.translations.serving import (
     OpenAIServingTranslation,
 )
 from vllm.entrypoints.serve.disagg.serving import ServingTokens
-from vllm.entrypoints.serve.middleware import ScalingMiddleware
+from vllm.entrypoints.serve.middleware import ServiceUnavailableMiddleware
 from vllm.entrypoints.serve.tokenize.serving import OpenAIServingTokenization
 from vllm.entrypoints.utils import (
     cli_env_setup,
@@ -587,8 +587,8 @@ def build_app(args: Namespace) -> FastAPI:
     if args.enable_request_id_headers:
         app.add_middleware(XRequestIdMiddleware)
 
-    # Add scaling middleware to check for scaling state
-    app.add_middleware(ScalingMiddleware)
+    # returns 503 when server is draining or otherwise unavailable
+    app.add_middleware(ServiceUnavailableMiddleware)
 
     if envs.VLLM_DEBUG_LOG_API_SERVER_RESPONSE:
         logger.warning(
