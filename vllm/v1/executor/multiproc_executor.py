@@ -402,6 +402,8 @@ class MultiprocExecutor(Executor):
             for p in active_procs:
                 p.terminate()
             if not wait_for_termination(active_procs, _WORKER_SIGTERM_TIMEOUT):
+                # re-evaluate which processes are still alive before SIGKILL
+                active_procs = [p for p in active_procs if p.is_alive()]
                 # SIGKILL as last resort
                 for p in active_procs:
                     if p.is_alive():
