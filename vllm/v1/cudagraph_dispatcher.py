@@ -92,7 +92,6 @@ class CudagraphDispatcher:
                             "Use values from cudagraph_capture_sizes."
                         )
 
-
     def _compute_bs_to_padded_vit_graph_size(self) -> None:
         """pre-compute the mapping from batch size to ViT padded graph size."""
         max_size = self.compilation_config.max_vit_cudagraph_capture_size
@@ -107,10 +106,13 @@ class CudagraphDispatcher:
                     self._bs_to_padded_vit_graph_size[bs] = start
                 else:
                     self._bs_to_padded_vit_graph_size[bs] = end
-        
 
     def _create_padded_batch_descriptor(
-        self, num_tokens: int, uniform_decode: bool, has_lora: bool, is_vit: bool = False
+        self,
+        num_tokens: int,
+        uniform_decode: bool,
+        has_lora: bool,
+        is_vit: bool = False,
     ) -> BatchDescriptor:
         max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
         uniform_decode_query_len = self.uniform_decode_query_len
@@ -131,7 +133,7 @@ class CudagraphDispatcher:
             num_reqs=num_reqs,
             uniform=uniform_decode,
             has_lora=has_lora,
-            is_vit=is_vit
+            is_vit=is_vit,
         )
 
     def add_cudagraph_key(
@@ -237,8 +239,14 @@ class CudagraphDispatcher:
         if (
             not self.keys_initialized
             or self.cudagraph_mode == CUDAGraphMode.NONE
-            or (not is_vit and num_tokens > self.compilation_config.max_cudagraph_capture_size)
-            or (is_vit and num_tokens > self.compilation_config.max_vit_cudagraph_capture_size)
+            or (
+                not is_vit
+                and num_tokens > self.compilation_config.max_cudagraph_capture_size
+            )
+            or (
+                is_vit
+                and num_tokens > self.compilation_config.max_vit_cudagraph_capture_size
+            )
         ):
             return CUDAGraphMode.NONE, BatchDescriptor(num_tokens, is_vit=is_vit)
 
@@ -264,7 +272,9 @@ class CudagraphDispatcher:
         # finally, just return no cudagraphs and a trivial batch descriptor
         return CUDAGraphMode.NONE, BatchDescriptor(num_tokens)
 
-    def get_capture_descs(self, is_vit: bool = False) -> list[tuple[CUDAGraphMode, list[BatchDescriptor]]]:
+    def get_capture_descs(
+        self, is_vit: bool = False
+    ) -> list[tuple[CUDAGraphMode, list[BatchDescriptor]]]:
         """
         Returns capture descriptors for cudagraph capturing.
 
