@@ -21,7 +21,6 @@ class SharedFusedMoE(FusedMoE):
     def __init__(
         self,
         shared_experts: torch.nn.Module | None,
-        gate: torch.nn.Module | None = None,
         use_overlapped: bool = True,
         **kwargs,
     ):
@@ -37,20 +36,17 @@ class SharedFusedMoE(FusedMoE):
             use_overlapped
             and not (
                 (self.enable_eplb and backend != "allgather_reducescatter")
-                or (self.moe_config.use_flashinfer_cutlass_kernels and self.dp_size > 1)
+                or (
+                    self.moe_config.use_flashinfer_cutlass_kernels
+                    and self.moe_config.dp_size > 1
+                )
             )
             and self._shared_experts is not None
         )
 
-        self._gate = gate
-
     @property
     def shared_experts(self) -> torch.nn.Module | None:
         return self._shared_experts if self.use_overlapped else None
-
-    @property
-    def gate(self) -> torch.nn.Module | None:
-        return self._gate if self.use_overlapped else None
 
     @property
     def is_internal_router(self) -> bool:
