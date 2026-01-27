@@ -942,10 +942,6 @@ async def run_server_worker(
 
         await init_app_state(engine_client, app.state, args)
 
-        # pass drain coordination event to launcher (multi-server only)
-        if client_config:
-            app.state.drain_event = client_config.get("drain_event")
-
         logger.info(
             "Starting vLLM API server %d on %s",
             engine_client.vllm_config.parallel_config._api_process_rank,
