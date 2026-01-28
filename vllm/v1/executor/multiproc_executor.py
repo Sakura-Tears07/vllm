@@ -59,10 +59,6 @@ from vllm.v1.worker.worker_base import WorkerWrapperBase
 
 logger = init_logger(__name__)
 
-# worker shutdown timeouts
-_WORKER_NATURAL_EXIT_TIMEOUT = 5.0
-_WORKER_SIGTERM_TIMEOUT = 2.0
-
 
 class FutureWrapper(Future):
     def __init__(
@@ -379,9 +375,9 @@ class MultiprocExecutor(Executor):
 
     @staticmethod
     def _ensure_worker_termination(worker_procs: list[BaseProcess]):
-        """Ensure that all worker processes are terminated. Assumes death
-        pipes have been closed. Waits for natural exit, then falls back to
-        terminate/kill."""
+        """Ensure that all worker processes are terminated. Assumes workers have
+        received termination requests. Waits for processing, then sends
+        termination and kill signals if needed."""
 
         def wait_for_termination(procs, timeout):
             if not time:
@@ -395,19 +391,15 @@ class MultiprocExecutor(Executor):
                 time.sleep(0.1)
             return False
 
-        # wait for workers to exit naturally (via death pipe)
-        if not wait_for_termination(worker_procs, _WORKER_NATURAL_EXIT_TIMEOUT):
-            # send SIGTERM if still running
-            active_procs = [p for p in worker_procs if p.is_alive()]
+        # Send SIGTERM if still running
+        active_procs = [proc for proc in worker_procs if proc.is_alive()]
+        for p in active_procs:
+            p.terminate()
+        if not wait_for_termination(active_procs, 4):
+            # Send SIGKILL if still running
+            active_procs = [p for p in active_procs if p.is_alive()]
             for p in active_procs:
-                p.terminate()
-            if not wait_for_termination(active_procs, _WORKER_SIGTERM_TIMEOUT):
-                # re-evaluate which processes are still alive before SIGKILL
-                active_procs = [p for p in active_procs if p.is_alive()]
-                # SIGKILL as last resort
-                for p in active_procs:
-                    if p.is_alive():
-                        p.kill()
+                p.kill()
 
     def shutdown(self):
         """Properly shut down the executor and its workers"""
@@ -700,9 +692,20 @@ class WorkerProc:
         """Worker initialization and execution loops.
         This runs a background process"""
 
-        # workers ignore signals; parent controls lifecycle via death pipe
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        # Signal handler used for graceful termination.
+        # SystemExit exception is only raised once to allow this and worker
+        # processes to terminate without error
+        shutdown_requested = False
+
+        def signal_handler(signum, frame):
+            nonlocal shutdown_requested
+            if not shutdown_requested:
+                shutdown_requested = True
+                raise SystemExit()
+
+        # Either SIGTERM or SIGINT will terminate the worker
+        signal.signal(signal.SIGTERM, signal_handler)
+        signal.signal(signal.SIGINT, signal_handler)
 
         worker = None
         # tuple[Connection, Connection]
@@ -766,6 +769,11 @@ class WorkerProc:
             else:
                 logger.exception("WorkerProc failed.")
 
+            # The parent sends a SIGTERM to all worker processes if
+            # any worker dies. Set this value so we don't re-throw
+            # SystemExit() to avoid zmq exceptions in __del__.
+            shutdown_requested = True
+
         finally:
             if ready_writer is not None:
                 ready_writer.close()
@@ -814,15 +822,9 @@ class WorkerProc:
         """Main busy loop for Multiprocessing Workers"""
         assert self.rpc_broadcast_mq is not None
         while True:
-            try:
-                method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
-                    cancel=cancel, indefinite=True
-                )
-            except RuntimeError as e:
-                # dequeue raises RuntimeError("cancelled") when cancel event is set
-                if "cancelled" in str(e):
-                    return
-                raise
+            method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
+                cancel=cancel, indefinite=True
+            )
             try:
                 if isinstance(method, str):
                     func = getattr(self.worker, method)
