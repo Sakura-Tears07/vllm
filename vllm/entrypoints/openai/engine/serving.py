@@ -279,10 +279,11 @@ class OpenAIServing:
 
     def _get_parser(
         self,
+        tokenizer: TokenizerLike,
         tool_parser_name: str | None = None,
         reasoning_parser_name: str | None = None,
         enable_auto_tools: bool = False,
-    ) -> type[Parser] | None:
+    ) -> Parser | None:
         """
         Get a unified Parser that handles both reasoning and tool parsing.
 
@@ -292,12 +293,13 @@ class OpenAIServing:
         reasoning and tool parsers.
 
         Args:
+            tokenizer: The tokenizer to use for parsing.
             tool_parser_name: The name of the tool parser.
             reasoning_parser_name: The name of the reasoning parser.
             enable_auto_tools: Whether auto tool choice is enabled.
 
         Returns:
-            A Parser class, or None if neither parser is specified.
+            A Parser instance, or None if neither parser is specified.
         """
         if not tool_parser_name and not reasoning_parser_name:
             return None
@@ -305,12 +307,12 @@ class OpenAIServing:
         # Strategy 1: If both names match, check for a unified parser with that name
         if tool_parser_name and tool_parser_name == reasoning_parser_name:
             try:
-                parser = ParserManager.get_parser(tool_parser_name)
+                parser_cls = ParserManager.get_parser(tool_parser_name)
                 logger.info(
                     "Using unified parser '%s' for both reasoning and tool parsing.",
                     tool_parser_name,
                 )
-                return parser
+                return parser_cls(tokenizer)
             except KeyError:
                 pass  # No unified parser with this name
 
@@ -318,12 +320,12 @@ class OpenAIServing:
         for name in [tool_parser_name, reasoning_parser_name]:
             if name:
                 try:
-                    parser = ParserManager.get_parser(name)
+                    parser_cls = ParserManager.get_parser(name)
                     logger.info(
                         "Using unified parser '%s' for both reasoning and tool parsing.",
                         name,
                     )
-                    return parser
+                    return parser_cls(tokenizer)
                 except KeyError:
                     pass
 
@@ -338,7 +340,7 @@ class OpenAIServing:
         _WrappedParser.reasoning_parser_cls = reasoning_parser_cls
         _WrappedParser.tool_parser_cls = tool_parser_cls
 
-        return _WrappedParser
+        return _WrappedParser(tokenizer)
 
     async def reset_mm_cache(self) -> None:
         self.input_processor.clear_mm_cache()
