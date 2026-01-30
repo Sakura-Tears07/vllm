@@ -47,9 +47,9 @@ class BatchDescriptor(NamedTuple):
     """
     Whether this batch has active LoRA adapters.
     """
-    is_vit: bool = False
+    is_mm_encoder: bool = False
     """
-    ViT Piecewise CUDA Graph Flag
+    mm_encoder Piecewise CUDA Graph Flag
     """
 
     def relax_for_mixed_batch_cudagraphs(self) -> "BatchDescriptor":
@@ -62,7 +62,7 @@ class BatchDescriptor(NamedTuple):
             num_reqs=None,
             uniform=False,
             has_lora=self.has_lora,
-            is_vit=self.is_vit,
+            is_mm_encoder=self.is_mm_encoder,
         )
 
 
@@ -246,7 +246,7 @@ class ForwardContext:
     all_moe_layers: list[str] | None = None
     moe_layer_index: int = 0
 
-    # ViT Multi-Modal Encoder flags used by backend compiler
+    # mm_encoder Multi-Modal Encoder flags used by backend compiler
     is_first_graph_in_mm_encoder_sequence: bool = True
     is_last_graph_in_mm_encoder_sequence: bool = True
 
