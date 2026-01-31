@@ -247,7 +247,6 @@ class CUDAGraphWrapper:
             input_addresses = [
                 x.data_ptr() for x in args if isinstance(x, torch.Tensor)
             ]
-            entry.input_addresses = input_addresses
             cudagraph = torch.cuda.CUDAGraph()
 
             with ExitStack() as stack:
@@ -289,11 +288,14 @@ class CUDAGraphWrapper:
 
             compilation_counter.num_cudagraph_captured += 1
 
+            # Save input addresses for debugging/replay verification
+            if self.is_debugging_mode:
+                entry.input_addresses = input_addresses
+
             # important: we need to return the output, rather than
             # the weak ref of the output, so that pytorch can correctly
             # manage the memory during cuda graph capture
             return output
-
         if self.is_debugging_mode:
             # check if the input addresses are the same
             new_input_addresses = [
