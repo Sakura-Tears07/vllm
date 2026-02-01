@@ -30,6 +30,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     kv_postprocess_blksize_and_layout_on_receive,
     kv_postprocess_blksize_on_receive,
     kv_postprocess_layout_on_receive,
+    reserve_numa_cores_for_kv_start_load,
     yield_req_data,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -894,6 +895,9 @@ class NixlConnectorWorker:
             self.use_host_buffer = False
         else:
             self.use_host_buffer = self.kv_buffer_device == "cpu"
+
+        if self.device_type == "cpu":
+            self.flag_for_cpu_core_binding = 0
 
         # support for oot platform which can't register nixl memory
         # type based on kv_buffer_device
@@ -2055,6 +2059,14 @@ class NixlConnectorWorker:
         Start loading by triggering non-blocking nixl_xfer.
         We check for these trnxs to complete in each step().
         """
+        # use the different numa cores from model_forward() for start_load_kv()
+        if self.device_type == "cpu" and self.flag_for_cpu_core_binding == 0:
+            self.flag_for_cpu_core_binding = 1
+
+            rsv_cores_for_kv = reserve_numa_cores_for_kv_start_load()
+            if rsv_cores_for_kv:
+                os.sched_setaffinity(0, rsv_cores_for_kv)
+
         for req_id, meta in metadata.reqs_to_recv.items():
             meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
                 meta.local_block_ids
