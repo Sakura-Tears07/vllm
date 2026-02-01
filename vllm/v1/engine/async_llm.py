@@ -33,7 +33,7 @@ from vllm.transformers_utils.config import maybe_register_config_serialize_by_va
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.async_utils import cancel_task_threadsafe
 from vllm.utils.collection_utils import as_list
-from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine import EngineCoreRequest, PauseMode
 from vllm.v1.engine.core_client import EngineCoreClient
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 from vllm.v1.engine.input_processor import InputProcessor
@@ -706,7 +706,8 @@ class AsyncLLM(EngineClient):
     async def pause_generation(
         self,
         *,
-        wait_for_inflight_requests: bool = False,
+        mode: PauseMode = "abort",
+        wait_for_inflight_requests: bool | None = None,
         clear_cache: bool = True,
     ) -> None:
         """
@@ -715,12 +716,18 @@ class AsyncLLM(EngineClient):
         New generation/encoding requests are blocked until resume.
 
         Args:
-            wait_for_inflight_requests: When ``True`` waits for in-flight
-                requests to finish before pausing. When ``False`` (default),
-                immediately aborts any in-flight requests.
-            clear_cache: Whether to clear KV cache and prefix cache after
+            mode: How to handle in-flight requests:
+                - ``"abort"``: Abort all in-flight requests immediately
+                  (default).
+                - ``"wait"``: Wait for in-flight requests to complete.
+                - ``"keep"``: Freeze requests in queue; they resume on
+                  :meth:`resume_generation`.
+            wait_for_inflight_requests: DEPRECATED: use mode argument.
+                Whether to wait for in-flight requests to complete before pausing.
+            clear_cache: DEPRECATED. Whether to clear KV cache and prefix cache after
                 draining. Set to ``False`` to preserve cache for faster resume.
                 Default is ``True`` (clear caches).
+
         """
 
         async with self._pause_cond:
@@ -728,24 +735,38 @@ class AsyncLLM(EngineClient):
                 return
             self._paused = True
 
-        if not wait_for_inflight_requests:
-            request_ids = list(self.output_processor.request_states.keys())
-            if request_ids:
-                await self.abort(request_ids, internal=True)
+            if wait_for_inflight_requests:
+                warnings.warn(
+                    "The `wait_for_inflight_requests` parameter in "
+                    "`AsyncLLM.pause_generation()` is deprecated. "
+                    "Please use `mode` argument instead.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+                mode = "wait"
 
-        # Wait for running requests to drain before clearing cache.
-        if self.output_processor.has_unfinished_requests():
-            await self.output_processor.wait_for_requests_to_drain()
+            if mode == "abort":
+                request_ids = list(self.output_processor.request_states.keys())
+                if request_ids:
+                    await self.abort(request_ids, internal=True)
+            elif mode == "wait":
+                if self.output_processor.has_unfinished_requests():
+                    await self.output_processor.wait_for_requests_to_drain()
+            else:  # mode == "keep"
+                # Freeze requests in the scheduler - they will resume on
+                # resume_generation().
+                await self.engine_core.pause_scheduler_async()
 
-        # Clear cache
-        if clear_cache:
-            await self.reset_prefix_cache()
-            await self.reset_mm_cache()
+            # Clear cache
+            if clear_cache:
+                await self.reset_prefix_cache()
+                await self.reset_mm_cache()
 
     async def resume_generation(self) -> None:
         """Resume generation after :meth:`pause_generation`."""
 
         async with self._pause_cond:
+            await self.engine_core.resume_scheduler_async()
             self._paused = False
             self._pause_cond.notify_all()  # Wake up all waiting requests
 
