@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import math
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 
-import numpy as np
 import torch
 import torch.nn as nn
 from transformers import ParakeetEncoder as HFParakeetEncoder
@@ -33,6 +33,8 @@ class ParakeetConfig(ParakeetEncoderConfig):
         assert isinstance(config, PretrainedConfig)
         return ParakeetConfig(
             **config.to_dict(),
+            scale_input=False,
+            attention_bias=False,
             llm_hidden_size=llm_hidden_size,
             max_position_embeddings=max_model_len
             + 1,  # + 1 because it seems like max_model_len+1 can be passed
@@ -145,8 +147,9 @@ class ParakeetExtractor(ParakeetFeatureExtractor):
         super().__init__(**asdict(self.config))
 
     def audio_token_count(self, audio_len: int) -> int:
-        num_frames = max(1, audio_len // self.hop_length)
-        return max(1, int(np.ceil(num_frames / float(self.config.subsampling_factor))))
+        num_frames = audio_len // self.hop_length
+        n_tokens = math.ceil(num_frames / self.config.subsampling_factor)
+        return max(1, n_tokens)
 
     def audio_length(self, audio_tokens: int) -> int:
         return int(audio_tokens * self.config.subsampling_factor * self.hop_length)
