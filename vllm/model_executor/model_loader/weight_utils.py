@@ -682,7 +682,12 @@ def safetensors_weights_iterator(
         loading_desc += " (eager)"
 
     leftover_state_dict: dict[str, torch.Tensor] = {}
-
+    hf_weights_files.sort(
+        key=lambda f: [
+            int(s) if s.isdigit() else s
+            for s in __import__("re").split(r"(\d+)", __import__("os").path.basename(f))
+        ]
+    )
     for st_file in tqdm(
         hf_weights_files,
         desc=loading_desc,
