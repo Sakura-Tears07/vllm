@@ -325,9 +325,18 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
 #endif
 }
 
+bool is_arm_bf16_supported() {
+#ifdef ARM_BF16_SUPPORT
+  return true;
+#else
+  return false;
+#endif
+}
+
 TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _utils), utils) {
   // CPU utils
   utils.def("init_cpu_threads_env(str cpu_ids) -> str", &init_cpu_threads_env);
+  utils.def("is_arm_bf16_supported() -> bool", &is_arm_bf16_supported);
 }
 
 TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cpu), cpu_ops) {

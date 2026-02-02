@@ -2840,6 +2840,14 @@ def is_onednn_acl_supported():
     return torch.ops._C.is_onednn_acl_supported()
 
 
+def is_arm_bf16_supported() -> bool:
+    try:
+        return bool(torch.ops._C_utils.is_arm_bf16_supported())
+    except (AttributeError, RuntimeError):
+        # Return False on platforms without the CPU utils extension
+        return False
+
+
 def create_onednn_mm(
     weight: torch.Tensor,  # [K, N]
     primitive_cache_size: int = 128,

@@ -12,7 +12,7 @@
 #include "cpu/utils.hpp"
 
 namespace cpu_attention {
-enum class ISA { AMX, VEC, VEC16, NEON };
+enum class ISA { AMX, VEC, VEC16, NEON, NEON_BFMMLA_128 };
 
 template <ISA isa, typename scalar_t, int64_t head_dim>
 class AttentionImpl {};
@@ -1067,7 +1067,7 @@ class AttentionMainLoop {
             // output_tile = p_tile @ v_tile, [MaxQHeadNumPerIteration,
             // HeadDimAlignment] = [MaxQHeadNumPerIteration, block_size] @
             // [block_size, HeadDimAlignment]
-            tile_gemm_t::template gemm<AttentionGemmPhase::PV, -1>(
+            tile_gemm_t::template gemm<AttentionGemmPhase::PV, head_dim>(
                 q_head_num, curr_prob_buffer, v_cache_block_ptr,
                 curr_partial_q_buffer, prob_buffer_stride, head_dim, head_dim,
                 block_size, curr_token_num, accum_c);
@@ -1113,6 +1113,8 @@ class AttentionMainLoop {
           }
           return pos;
         }();
+        // Clamp to tile end to avoid OOB when window starts past the tile
+        left_kv_pos = std::min(left_kv_pos, kv_tile_end_pos);
 
         int32_t right_kv_pos = [&]() {
           int32_t pos = kv_tile_end_pos;
