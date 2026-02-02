@@ -109,6 +109,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
+    KVCacheInfoForSpecDecode,
     MultipleOf,
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
@@ -1848,6 +1849,7 @@ class GPUModelRunner(
         # Prepare the attention metadata for each KV cache group and make layers
         # in the same group share the same metadata.
         spec_decode_common_attn_metadata = None
+
         for kv_cache_gid, kv_cache_group in enumerate(kv_cache_groups):
             cm = copy(cm_base)  # shallow copy
 
@@ -1869,6 +1871,19 @@ class GPUModelRunner(
                         spec_decode_common_attn_metadata = cm
                 else:
                     spec_decode_common_attn_metadata = cm
+
+                sd_cm = spec_decode_common_attn_metadata
+                if sd_cm is not None:
+                    # Speculative Decoding requires Information about each KVCache Group
+                    # Below we instantiate this information and pass it over
+                    # CommonAttentionMetadata
+                    kv_cache_info_by_gid: dict[int, KVCacheInfoForSpecDecode] = {}
+                    for gid, kv_cache_group in enumerate(kv_cache_groups):
+                        kv_cache_info_by_gid[gid] = KVCacheInfoForSpecDecode(
+                            block_table=_get_block_table(gid),
+                            slot_mapping=slot_mappings[gid],
+                        )
+                    sd_cm.kv_cache_info_by_gid = kv_cache_info_by_gid
 
             for attn_gid in range(len(self.attn_groups[kv_cache_gid])):
                 if ubatch_slices is not None:
@@ -6040,15 +6055,6 @@ class GPUModelRunner(
         kv_caches = self.initialize_kv_cache_tensors(
             kv_cache_config, kernel_block_sizes
         )
-
-        if self.speculative_config and (
-            self.speculative_config.use_eagle()
-            or self.speculative_config.uses_draft_model()
-        ):
-            assert isinstance(self.drafter, EagleProposer | DraftModelProposer)
-            # validate all draft model layers belong to the same kv cache
-            # group
-            self.drafter.validate_same_kv_cache_group(kv_cache_config)
 
         if has_kv_transfer_group():
             kv_transfer_group = get_kv_transfer_group()

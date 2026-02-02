@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ast
+from collections import defaultdict
 from dataclasses import replace
+from functools import cached_property
 from importlib.util import find_spec
 from typing import cast
 
@@ -28,8 +30,10 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.attention.backend import (
+    AttentionMetadata,
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
+    KVCacheInfoForSpecDecode,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.tree_attn import (
@@ -38,7 +42,6 @@ from vllm.v1.attention.backends.tree_attn import (
 )
 from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
 from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
-from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.sampler import _SAMPLING_EPS
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
@@ -49,6 +52,7 @@ from vllm.v1.spec_decode.utils import (
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
+from vllm.v1.worker.utils import layer_names_to_kv_cache_group_id
 
 logger = init_logger(__name__)
 
@@ -169,8 +173,9 @@ class SpecDecodeBaseProposer:
             with_numpy=True,
         )
 
-        self._slot_mapping_buffer = torch.zeros(
-            self.max_num_tokens, dtype=torch.int64, device=device
+        # Per-gid slot-mapping buffers (lazily created via defaultdict).
+        self._slot_mapping_buffer_by_gid: defaultdict[int, torch.Tensor] = defaultdict(
+            self.new_slot_mapping_buffer
         )
 
         # Determine allowed attention backends once during initialization.
@@ -231,6 +236,10 @@ class SpecDecodeBaseProposer:
             1, len(self.tree_choices) + 1, device=device, dtype=torch.int32
         ).repeat(max_batch_size, 1)
 
+    @cached_property
+    def layer_names_to_kv_cache_gid(self) -> dict[str, int]:
+        return layer_names_to_kv_cache_group_id(self.runner.attn_groups)
+
     def _get_positions(self, num_tokens: int):
         if self.uses_mrope:
             return self.mrope_positions[:, :num_tokens]
@@ -251,22 +260,51 @@ class SpecDecodeBaseProposer:
                 positions = positions[0]
             self.positions[:num_tokens] = positions
 
-    def _get_slot_mapping(
+    def new_slot_mapping_buffer(self) -> torch.Tensor:
+        """Create a new slot-mapping buffer for one KV cache group."""
+        return torch.zeros(
+            self.max_num_tokens,
+            dtype=torch.int64,
+            device=self.hidden_states.device,
+        )
+
+    def _get_slot_mapping_buffer_for_inference(
         self,
         num_tokens: int,
-        slot_mapping: torch.Tensor | None = None,
+        kv_cache_info_by_gid: dict[int, KVCacheInfoForSpecDecode],
     ) -> dict[str, torch.Tensor]:
-        """Return slot_mapping dict for EAGLE layers.
+        """Return slot_mapping dict for EAGLE/draft layers during inference.
 
-        If slot_mapping is provided, copies it into the buffer first.
+        Copies per-group slot mappings from CommonAttentionMetadata into
+        per-gid buffers and returns views into those buffers.
         """
-        if slot_mapping is not None:
-            num_actual = slot_mapping.shape[0]
-            self._slot_mapping_buffer[:num_actual].copy_(slot_mapping)
-            if num_tokens > num_actual:
-                self._slot_mapping_buffer[num_actual:num_tokens].fill_(PADDING_SLOT_ID)
+        # COPY
+        for gid, kv_cache_info in kv_cache_info_by_gid.items():
+            buf = self._slot_mapping_buffer_by_gid[gid]
+            src = kv_cache_info.slot_mapping
+            n = min(num_tokens, src.shape[0])
+            buf[:n].copy_(src[:n])
+            if n < num_tokens:
+                buf[n:num_tokens].fill_(PADDING_SLOT_ID)
 
-        view = self._slot_mapping_buffer[:num_tokens]
+        # READ
+        layer_to_buffer: dict[str, torch.Tensor] = {}
+        layer_names = [*self.attn_layer_names, *self.indexer_layer_names]
+        for layer_name in layer_names:
+            gid = self.layer_names_to_kv_cache_gid[layer_name]
+            buf = self._slot_mapping_buffer_by_gid[gid][:num_tokens]
+            layer_to_buffer[layer_name] = buf
+
+        return layer_to_buffer
+
+    def _get_slot_mapping_buffers_for_dummy_run(
+        self, num_tokens: int
+    ) -> dict[str, torch.Tensor]:
+        """Return slot_mapping dict for EAGLE/draft layers during dummy run.
+        Uses per-gid buffer (gid 0).
+        """
+        buf = self._slot_mapping_buffer_by_gid[0]
+        view = buf[:num_tokens]
         return {name: view for name in self.attn_layer_names + self.indexer_layer_names}
 
     def initialize_cudagraph_keys(self, cudagraph_mode: CUDAGraphMode) -> None:
@@ -314,6 +352,11 @@ class SpecDecodeBaseProposer:
             )
             assert target_hidden_states.shape[-1] == self.hidden_size
 
+        assert self.runner is not None
+
+        # Per-group block tables, block sizes, slot mappings (from common_attn_metadata)
+        assert isinstance(common_attn_metadata.kv_cache_info_by_gid, dict)
+
         num_tokens, last_token_indices, common_attn_metadata = (
             self.set_inputs_first_pass(
                 target_token_ids=target_token_ids,
@@ -324,17 +367,25 @@ class SpecDecodeBaseProposer:
                 num_rejected_tokens_gpu=num_rejected_tokens_gpu,
             )
         )
+        assert common_attn_metadata.kv_cache_info_by_gid is not None
 
-        assert self.runner is not None
+        # Build attention metadata for each KV cache group
+        per_layer_attn_metadata: dict[str, AttentionMetadata] = {}
 
-        if self.attn_metadata_builder is None:
-            attn_metadata_builder = self._get_attention_metadata_builder()
-        else:
-            attn_metadata_builder = self.attn_metadata_builder
+        attn_metadata_by_gid: dict[int, AttentionMetadata] = {}
+        for gid, kv_cache_info in common_attn_metadata.kv_cache_info_by_gid.items():
+            builder = self._get_metadata_builder(gid)
+            attn_metadata = builder.build_for_drafting(
+                common_attn_metadata=common_attn_metadata, draft_index=0
+            )
+            attn_metadata.slot_mapping = kv_cache_info.slot_mapping
+            attn_metadata.block_table = kv_cache_info.block_table
+            attn_metadata_by_gid[gid] = attn_metadata
 
-        attn_metadata = attn_metadata_builder.build_for_drafting(
-            common_attn_metadata=common_attn_metadata, draft_index=0
-        )
+        for layer_name in self.attn_layer_names:
+            gid = self.layer_names_to_kv_cache_gid[layer_name]
+            per_layer_attn_metadata[layer_name] = attn_metadata_by_gid[gid]
+
         # FIXME: support hybrid kv for draft model (remove separate indexer)
         if self.draft_indexer_metadata_builder:
             draft_indexer_metadata = (
@@ -345,11 +396,6 @@ class SpecDecodeBaseProposer:
             )
         else:
             draft_indexer_metadata = None
-        # At this moment, we assume all eagle layers belong to the same KV
-        # cache group, thus using the same attention metadata.
-        per_layer_attn_metadata = {}
-        for layer_name in self.attn_layer_names:
-            per_layer_attn_metadata[layer_name] = attn_metadata
 
         for layer_name in self.indexer_layer_names:
             assert draft_indexer_metadata is not None
@@ -400,16 +446,17 @@ class SpecDecodeBaseProposer:
             num_tokens=num_input_tokens,
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
-            slot_mapping=self._get_slot_mapping(
-                num_input_tokens, common_attn_metadata.slot_mapping
+            slot_mapping=self._get_slot_mapping_buffer_for_inference(
+                num_tokens=num_input_tokens,
+                kv_cache_info_by_gid=common_attn_metadata.kv_cache_info_by_gid,
             ),
         ):
             ret_hidden_states = self.model(**model_kwargs)
-            if not self.model_returns_tuple():
-                last_hidden_states = ret_hidden_states
-                hidden_states = last_hidden_states
-            else:
-                last_hidden_states, hidden_states = ret_hidden_states
+        if not self.model_returns_tuple():
+            last_hidden_states = ret_hidden_states
+            hidden_states = last_hidden_states
+        else:
+            last_hidden_states, hidden_states = ret_hidden_states
 
         sample_hidden_states = last_hidden_states[last_token_indices]
         logits = self.model.compute_logits(sample_hidden_states)
@@ -538,38 +585,55 @@ class SpecDecodeBaseProposer:
             if common_attn_metadata._num_computed_tokens_cpu is not None:
                 common_attn_metadata._num_computed_tokens_cpu += 1
 
-            # Compute the slot mapping.
-            block_size = attn_metadata_builder.kv_cache_spec.block_size
-            if self.uses_mrope:
-                # all dimensions of positions are the same
-                block_numbers = clamped_positions[0] // block_size
-            else:
-                block_numbers = clamped_positions // block_size
-            block_ids = common_attn_metadata.block_table_tensor.gather(
-                dim=1, index=block_numbers.view(-1, 1)
-            )
-            block_ids = block_ids.view(-1)
-            if self.uses_mrope:
-                common_attn_metadata.slot_mapping = (
-                    block_ids * block_size + clamped_positions[0] % block_size
+            # Compute per-group slot mappings and rebuild attention metadata.
+            attn_metadata_by_gid = {}
+            new_kv_cache_info_by_gid: dict[int, KVCacheInfoForSpecDecode] = {}
+            for gid, kv_cache_info in common_attn_metadata.kv_cache_info_by_gid.items():
+                blk_table_tensor = kv_cache_info.block_table
+
+                # Compute per-group block_size and block_numbers
+                builder = self._get_metadata_builder(gid)
+                group_block_size = builder.kv_cache_spec.block_size
+                if self.uses_mrope:
+                    group_block_numbers = clamped_positions[0] // group_block_size
+                else:
+                    group_block_numbers = clamped_positions // group_block_size
+
+                block_ids = blk_table_tensor.gather(
+                    dim=1, index=group_block_numbers.view(-1, 1)
                 )
-            else:
-                common_attn_metadata.slot_mapping = (
-                    block_ids * block_size + clamped_positions % block_size
+                block_ids = block_ids.view(-1)
+                if self.uses_mrope:
+                    slot_mapping = (
+                        block_ids * group_block_size
+                        + clamped_positions[0] % group_block_size
+                    )
+                else:
+                    slot_mapping = (
+                        block_ids * group_block_size
+                        + clamped_positions % group_block_size
+                    )
+                slot_mapping.masked_fill_(exceeds_max_model_len, PADDING_SLOT_ID)
+                new_kv_cache_info_by_gid[gid] = kv_cache_info.replace(
+                    slot_mapping=slot_mapping
                 )
-            # Mask out the slot mappings that exceed the max model length.
-            # Otherwise, the KV cache will be inadvertently updated with the
-            # padding tokens.
-            common_attn_metadata.slot_mapping.masked_fill_(
-                exceeds_max_model_len, PADDING_SLOT_ID
+
+                attn_metadata = builder.build_for_drafting(
+                    common_attn_metadata=common_attn_metadata,
+                    draft_index=token_index + 1,
+                )
+                attn_metadata.slot_mapping = slot_mapping
+                attn_metadata.block_table = blk_table_tensor
+
+                attn_metadata_by_gid[gid] = attn_metadata
+
+            common_attn_metadata = common_attn_metadata.replace(
+                kv_cache_info_by_gid=new_kv_cache_info_by_gid
             )
 
-            # Rebuild attention metadata
-            attn_metadata = attn_metadata_builder.build_for_drafting(  # type: ignore
-                common_attn_metadata=common_attn_metadata, draft_index=token_index + 1
-            )
             for layer_name in self.attn_layer_names:
-                per_layer_attn_metadata[layer_name] = attn_metadata
+                gid = self.layer_names_to_kv_cache_gid[layer_name]
+                per_layer_attn_metadata[layer_name] = attn_metadata_by_gid[gid]
 
             # copy inputs to buffer for cudagraph
             self.input_ids[:batch_size] = input_ids
@@ -593,14 +657,17 @@ class SpecDecodeBaseProposer:
             if self.pass_hidden_states_to_model:
                 model_kwargs["hidden_states"] = self.hidden_states[:input_batch_size]
 
+            kv_cache_info_by_gid = common_attn_metadata.kv_cache_info_by_gid
+            assert kv_cache_info_by_gid is not None
             with set_forward_context(
                 per_layer_attn_metadata,
                 self.vllm_config,
                 num_tokens=input_batch_size,
                 num_tokens_across_dp=batch_size_across_dp,
                 cudagraph_runtime_mode=cudagraph_runtime_mode,
-                slot_mapping=self._get_slot_mapping(
-                    input_batch_size, common_attn_metadata.slot_mapping
+                slot_mapping=self._get_slot_mapping_buffer_for_inference(
+                    num_tokens=input_batch_size,
+                    kv_cache_info_by_gid=kv_cache_info_by_gid,
                 ),
             ):
                 ret_hidden_states = self.model(**model_kwargs)
@@ -789,8 +856,9 @@ class SpecDecodeBaseProposer:
             num_actual_tokens=total_num_tokens,
             max_query_len=new_query_len_per_req.max().item(),
             max_seq_len=common_attn_metadata.seq_lens_cpu.max().item(),
-            block_table_tensor=common_attn_metadata.block_table_tensor,
-            slot_mapping=common_attn_metadata.slot_mapping[:total_num_tokens],
+            block_table_tensor=torch.empty(0),  # block_table_tensor is set in propose()
+            slot_mapping=torch.empty(0),  # slot_mapping is set in propose()
+            kv_cache_info_by_gid=common_attn_metadata.kv_cache_info_by_gid,
             causal=True,
             dcp_local_seq_lens=common_attn_metadata.dcp_local_seq_lens,
         )
@@ -819,6 +887,8 @@ class SpecDecodeBaseProposer:
             0
         ].get_metadata_builder()
         assert isinstance(tree_attn_metadata_builder, TreeAttentionMetadataBuilder)
+
+        assert common_attn_metadata.kv_cache_info_by_gid is not None
 
         total_num_drafts = self.cu_drafts_per_level[0]
         level_num_drafts = total_num_drafts
@@ -906,7 +976,7 @@ class SpecDecodeBaseProposer:
             # sequence length to 1 to minimize their overheads in attention.
             attn_metadata.seq_lens.masked_fill_(exceeds_max_model_len, 1)
 
-            # Compute the slot mapping.
+            # Compute slot mapping
             block_size = tree_attn_metadata_builder.kv_cache_spec.block_size
             query_positions = flattened_draft_positions[:, level : level + query_len]
             block_numbers = query_positions // block_size
@@ -929,14 +999,17 @@ class SpecDecodeBaseProposer:
                 num_tokens
             )
             num_input_tokens = batch_desc.num_tokens
+            kv_cache_info_by_gid = common_attn_metadata.kv_cache_info_by_gid
+            assert kv_cache_info_by_gid is not None
             # Run the model.
             with set_forward_context(
                 per_layer_attn_metadata,
                 self.vllm_config,
                 num_tokens=num_input_tokens,
                 cudagraph_runtime_mode=cudagraph_runtime_mode,
-                slot_mapping=self._get_slot_mapping(
-                    num_input_tokens, attn_metadata.slot_mapping
+                slot_mapping=self._get_slot_mapping_buffer_for_inference(
+                    num_tokens=num_input_tokens,
+                    kv_cache_info_by_gid=kv_cache_info_by_gid,
                 ),
             ):
                 last_hidden_states, hidden_states = self.model(
@@ -1068,8 +1141,9 @@ class SpecDecodeBaseProposer:
             num_actual_tokens=total_num_tokens,
             max_query_len=new_query_len_per_req.max().item(),
             max_seq_len=new_seq_lens_cpu.max().item(),
-            block_table_tensor=common_attn_metadata.block_table_tensor,
-            slot_mapping=common_attn_metadata.slot_mapping[token_indices],
+            block_table_tensor=torch.empty(0),  # block_table_tensor is set in propose()
+            slot_mapping=torch.empty(0),  # slot_mapping is set in propose()
+            kv_cache_info_by_gid=common_attn_metadata.kv_cache_info_by_gid,
             causal=True,
             dcp_local_seq_lens=common_attn_metadata.dcp_local_seq_lens,
         )
@@ -1311,7 +1385,9 @@ class SpecDecodeBaseProposer:
                 and slot_mappings is not None
                 and self.attn_layer_names[0] in slot_mappings
             ):
-                slot_mapping_dict = self._get_slot_mapping(num_input_tokens)
+                slot_mapping_dict = self._get_slot_mapping_buffers_for_dummy_run(
+                    num_tokens=num_input_tokens
+                )
             else:
                 slot_mapping_dict = slot_mappings or {}
 
@@ -1339,30 +1415,8 @@ class SpecDecodeBaseProposer:
                     kwargs["hidden_states"] = self.hidden_states[:num_input_tokens]
                 self.model(**kwargs)
 
-    def _get_attention_metadata_builder(self) -> AttentionMetadataBuilder:
-        """Find and return the attention metadata builders for EAGLE layers.
-
-        Returns:
-            The metadata builders for EAGLE layers.
-
-        Raises:
-            AssertionError: If no metadata builders are found for EAGLE layers.
-        """
-        builder = None
-        chosen_layer = self.attn_layer_names[0]
-
-        for kv_cache_group in self.runner.attn_groups:
-            for attn_group in kv_cache_group:
-                if chosen_layer in attn_group.layer_names:
-                    builder = attn_group.get_metadata_builder()
-                    break
-            if builder is not None:
-                break
-
-        assert builder is not None, (
-            "Failed to find attention metadata builder for EAGLE layers."
-        )
-        return builder
+    def _get_metadata_builder(self, kv_cache_group_id: int) -> AttentionMetadataBuilder:
+        return self.runner.attn_groups[kv_cache_group_id][0].get_metadata_builder()
 
     def _get_eagle3_use_aux_hidden_state_from_config(self) -> bool:
         """
@@ -1379,29 +1433,6 @@ class SpecDecodeBaseProposer:
         if eagle_config is not None:
             use_aux_hidden_state = eagle_config.get("use_aux_hidden_state", True)
         return use_aux_hidden_state
-
-    def validate_same_kv_cache_group(self, kv_cache_config: KVCacheConfig) -> None:
-        """
-        Validate that all drafting layers belong to the same KVCacheGroup.
-        Need this assumption to ensure all drafting layers can use the
-        same AttentionMetadata.
-        May extend to multiple AttentionMetadata in the future.
-        """
-        kv_cache_groups: dict[str, int] = {}
-        for id, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
-            for layer_name in kv_cache_group.layer_names:
-                kv_cache_groups[layer_name] = id
-        assert (
-            len(
-                set(
-                    [
-                        kv_cache_groups[layer_name]
-                        for layer_name in self.attn_layer_names
-                    ]
-                )
-            )
-            == 1
-        ), "All drafting layers should belong to the same kv cache group"
 
     def _pad_batch_across_dp(
         self,
