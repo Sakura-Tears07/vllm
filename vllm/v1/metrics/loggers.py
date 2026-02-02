@@ -590,6 +590,43 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             counter_prompt_tokens, engine_indexes, model_name
         )
 
+        # Labeled prompt token counters by source (for P/D disaggregation)
+        counter_prompt_tokens_by_source = self._counter_cls(
+            name="vllm:prompt_tokens_by_source",
+            documentation="Number of prompt tokens by source.",
+            labelnames=labelnames + ["source"],
+        )
+        self.counter_prompt_tokens_computed: dict[int, Counter] = {}
+        self.counter_prompt_tokens_local_cache_hit: dict[int, Counter] = {}
+        self.counter_prompt_tokens_external_kv_transfer: dict[int, Counter] = {}
+        for idx in engine_indexes:
+            # Provide all labels at once: model_name, engine, source
+            self.counter_prompt_tokens_computed[idx] = (
+                counter_prompt_tokens_by_source.labels(
+                    model_name, str(idx), "local_compute"
+                )
+            )
+            self.counter_prompt_tokens_local_cache_hit[idx] = (
+                counter_prompt_tokens_by_source.labels(
+                    model_name, str(idx), "local_cache_hit"
+                )
+            )
+            self.counter_prompt_tokens_external_kv_transfer[idx] = (
+                counter_prompt_tokens_by_source.labels(
+                    model_name, str(idx), "external_kv_transfer"
+                )
+            )
+
+        # Cached prompt tokens counter (total cached, has -1 adjustment when all cached)
+        counter_prompt_tokens_cached = self._counter_cls(
+            name="vllm:prompt_tokens_cached",
+            documentation="Number of cached prompt tokens (local + external).",
+            labelnames=labelnames,
+        )
+        self.counter_prompt_tokens_cached = make_per_engine(
+            counter_prompt_tokens_cached, engine_indexes, model_name
+        )
+
         counter_generation_tokens = self._counter_cls(
             name="vllm:generation_tokens",
             documentation="Number of generation tokens processed.",
@@ -1070,6 +1107,14 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             iteration_stats.num_preempted_reqs
         )
         self.counter_prompt_tokens[engine_idx].inc(iteration_stats.num_prompt_tokens)
+        # Labeled prompt token counters by source
+        pts = iteration_stats.prompt_token_stats
+        self.counter_prompt_tokens_computed[engine_idx].inc(pts.computed)
+        self.counter_prompt_tokens_local_cache_hit[engine_idx].inc(pts.local_cache_hit)
+        self.counter_prompt_tokens_external_kv_transfer[engine_idx].inc(
+            pts.external_kv_transfer
+        )
+        self.counter_prompt_tokens_cached[engine_idx].inc(pts.cached_tokens)
         self.counter_generation_tokens[engine_idx].inc(
             iteration_stats.num_generation_tokens
         )

@@ -231,6 +231,28 @@ class FinishedRequestStats:
     num_cached_tokens: int = 0
 
 
+@dataclass
+class PromptTokenStats:
+    """Breakdown of prompt tokens by source for accurate metrics.
+
+    In P/D disaggregation, prompt tokens can come from different sources:
+    - computed: Tokens that were actually prefilled locally
+    - local_cache_hit: Tokens retrieved from local prefix cache
+    - external_kv_transfer: Tokens whose KV cache was transferred from another node
+    - cached_tokens: Total tokens with KV cache (local + external, after -1 adjustment)
+
+    This breakdown enables labeled Prometheus metrics like:
+    vllm:prompt_tokens_by_source_total{source="local_compute"}
+    vllm:prompt_tokens_by_source_total{source="local_cache_hit"}
+    vllm:prompt_tokens_by_source_total{source="external_kv_transfer"}
+    """
+
+    computed: int = 0  # Locally computed (actual prefill work)
+    local_cache_hit: int = 0  # From local prefix cache
+    external_kv_transfer: int = 0  # From P/D KV transfer
+    cached_tokens: int = 0  # Total cached (has -1 adjustment when all cached)
+
+
 class IterationStats:
     """Stats associated with a single set of EngineCoreOutputs."""
 
@@ -238,6 +260,8 @@ class IterationStats:
         self.iteration_timestamp = time.time()
         self.num_generation_tokens = 0
         self.num_prompt_tokens = 0
+        # Prompt token breakdown by source (for labeled metrics)
+        self.prompt_token_stats = PromptTokenStats()
         self.num_preempted_reqs = 0
         self.finished_requests: list[FinishedRequestStats] = []
         self.max_num_generation_tokens_iter: list[int] = []
@@ -268,6 +292,30 @@ class IterationStats:
 
         self.num_generation_tokens += num_new_generation_tokens
         if is_prefilling:
+            # Compute breakdown from existing fields:
+            # - num_cached_tokens: total cached (local + external), has -1 adjustment
+            #   when all tokens were cached (to force recomputation of last token)
+            # - num_external_computed_tokens: original kv transfer count from connector
+            #
+            # Check if -1 adjustment was applied (all tokens were cached)
+            adjustment = 1 if (output.num_cached_tokens + 1 == prompt_len) else 0
+
+            computed = prompt_len - output.num_cached_tokens
+            external_kv_transfer = output.num_external_computed_tokens
+            local_cache_hit = (
+                output.num_cached_tokens
+                + adjustment
+                - output.num_external_computed_tokens
+            )
+            cached_tokens = output.num_cached_tokens
+
+            self.prompt_token_stats.computed += computed
+            self.prompt_token_stats.local_cache_hit += local_cache_hit
+            self.prompt_token_stats.external_kv_transfer += external_kv_transfer
+            self.prompt_token_stats.cached_tokens += cached_tokens
+
+            # num_prompt_tokens = total (all sources)
+            # Maintains backward compatibility for console/Prometheus
             self.num_prompt_tokens += prompt_len
 
             first_token_latency = self._time_since(req_stats.arrival_time)
