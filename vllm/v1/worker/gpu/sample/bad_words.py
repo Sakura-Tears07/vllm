@@ -222,7 +222,7 @@ def _bad_words_kernel_with_spec(
     prefill_len = tl.load(prefill_len_ptr + req_state_idx)
     output_len = tl.load(output_len_ptr + req_state_idx)
     num_output = (prefill_len - prompt_len) + output_len
-    effective_len = num_output + pos - 1
+    effective_len = num_output + pos
 
     bd_offsets_base = bad_word_offsets_ptr + req_state_idx * bad_word_offsets_stride
     bd_tokens_base = bad_word_token_ids_ptr + req_state_idx * bad_word_token_ids_stride
@@ -240,15 +240,13 @@ def _bad_words_kernel_with_spec(
 
     last_token = tl.load(bd_tokens_base + end - 1)
     match = 1
-    spec_start_pos = num_output - 1
-
     for i in range(prefix_len):
         expected = tl.load(bd_tokens_base + start + i)
         actual_pos = effective_len - prefix_len + i
 
-        from_spec_input = actual_pos >= spec_start_pos
+        from_spec_input = actual_pos >= num_output
         if from_spec_input:
-            spec_offset = actual_pos - spec_start_pos
+            spec_offset = actual_pos - num_output
             actual = tl.load(input_ids_ptr + cur_req_first_pos + spec_offset)
         else:
             actual = tl.load(output_base + actual_pos)
