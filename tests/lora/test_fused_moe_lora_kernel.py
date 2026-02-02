@@ -27,14 +27,6 @@ def reset_device(reset_default_device):
     pass
 
 
-def round_up(x, base):
-    return ((x + base - 1) // base) * base
-
-
-def CEILDIV(x, y):
-    return (x + y - 1) // y
-
-
 def assign_loras_to_tokens(num_tokens: int, num_sequences: int, max_loras: int):
     """
     Split `num_tokens` into `num_sequences` sequences.
@@ -121,6 +113,10 @@ def sample_data(
     return topk_ids, topk_weights, token_lora_mapping
 
 
+def round_up(x, base):
+    return ((x + base - 1) // base) * base
+
+
 def use_fused_moe_lora_kernel(
     topk_ids,
     topk_weights,
@@ -137,34 +133,40 @@ def use_fused_moe_lora_kernel(
     fully_sharded=False,
     offset=0,
 ):
-    max_num_tokens_padded = topk_ids.numel() + num_experts * (block_size - 1)
+    num_virtual_experts = num_experts * max_loras
+    max_num_tokens_padded = topk_ids.numel() + num_virtual_experts * (block_size - 1)
     max_num_tokens_padded = round_up(max_num_tokens_padded, block_size)
-    max_num_m_blocks = CEILDIV(max_num_tokens_padded, block_size)
+    max_num_m_blocks = (max_num_tokens_padded + block_size - 1) // block_size
 
-    # init output tensors
     sorted_token_ids = torch.empty(
-        (max_loras * max_num_tokens_padded,),
+        (max_num_tokens_padded,),
         dtype=torch.int32,
+        device=topk_ids.device,
     )
-    expert_ids = torch.empty((max_loras * max_num_m_blocks,), dtype=torch.int32)
-    num_tokens_post_padded = torch.empty((max_loras,), dtype=torch.int32)
-    adapter_enabled = torch.ones(max_loras + 1, dtype=torch.int32)
-    lora_ids = torch.arange(max_loras + 2, dtype=torch.int32)
+    expert_ids = torch.empty(
+        (max_num_m_blocks,),
+        dtype=torch.int32,
+        device=topk_ids.device,
+    )
+    num_tokens_post_pad = torch.empty((1,), dtype=torch.int32, device=topk_ids.device)
 
-    # call kernel
+    adapter_enabled = torch.ones(
+        (max_loras + 1,), dtype=torch.int32, device=topk_ids.device
+    )
+    lora_ids = torch.arange(max_loras + 2, dtype=torch.int32, device=topk_ids.device)
+
     ops.moe_lora_align_block_size(
         topk_ids,
+        lora_ids,
+        adapter_enabled,
         token_lora_mapping,
-        num_experts,
-        block_size,
+        num_virtual_experts,
         max_loras,
-        max_num_tokens_padded,
-        max_num_m_blocks,
+        block_size,
         sorted_token_ids,
         expert_ids,
-        num_tokens_post_padded,
-        adapter_enabled,
-        lora_ids,
+        num_tokens_post_pad,
+        None,  # expert_map
     )
 
     config = {
@@ -178,8 +180,6 @@ def use_fused_moe_lora_kernel(
     }
 
     mul_routed_weight = False
-    expert_ids = expert_ids.view(max_loras, -1)
-    sorted_token_ids = sorted_token_ids.view(max_loras, -1)
 
     fused_moe_lora(
         output,
@@ -189,10 +189,9 @@ def use_fused_moe_lora_kernel(
         topk_weights,
         sorted_token_ids,
         expert_ids,
-        num_tokens_post_padded,
+        num_tokens_post_pad,
         max_lora_rank,
         top_k_num,
-        lora_ids,
         adapter_enabled,
         config["BLOCK_SIZE_M"],
         config["BLOCK_SIZE_N"],

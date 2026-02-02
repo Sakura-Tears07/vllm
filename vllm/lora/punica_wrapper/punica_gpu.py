@@ -97,7 +97,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             scale (float): Scaling factor for the operation
         """
 
-        x = x.view(-1, x.shape[-1])
+        x = x.view(-1, x.shape[-1]).contiguous()
         lora_shrink(
             x,
             lora_a_stacked,
@@ -315,23 +315,26 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         Aligns tokens and experts into block-sized chunks for LoRA-based
         mixture-of-experts (MoE) execution.
         """
-        max_num_tokens_padded = topk_ids.numel() + num_experts * (block_size - 1)
+        num_virtual_experts = num_experts * max_loras
+        max_num_tokens_padded = topk_ids.numel() + num_virtual_experts * (
+            block_size - 1
+        )
         if pad_sorted_ids:
             max_num_tokens_padded = round_up(max_num_tokens_padded, block_size)
         sorted_ids = torch.empty(
-            (max_loras * max_num_tokens_padded,),
+            (max_num_tokens_padded,),
             dtype=torch.int32,
             device=topk_ids.device,
         )
         max_num_m_blocks = triton.cdiv(max_num_tokens_padded, block_size)
         # Expert ids must be set default to -1 to prevent a blank block
         expert_ids = torch.empty(
-            (max_loras * max_num_m_blocks,),
+            (max_num_m_blocks,),
             dtype=torch.int32,
             device=topk_ids.device,
         )
         num_tokens_post_pad = torch.empty(
-            (max_loras), dtype=torch.int32, device=topk_ids.device
+            (1,), dtype=torch.int32, device=topk_ids.device
         )
 
         (token_lora_mapping, _, _, _, lora_ids, _) = self.token_mapping_meta.meta_args(
@@ -340,20 +343,17 @@ class PunicaWrapperGPU(PunicaWrapperBase):
 
         ops.moe_lora_align_block_size(
             topk_ids,
+            lora_ids,
+            adapter_enabled,
             token_lora_mapping,
-            num_experts,
-            block_size,
+            num_virtual_experts,
             max_loras,
-            max_num_tokens_padded,
-            max_num_m_blocks,
+            block_size,
             sorted_ids,
             expert_ids,
             num_tokens_post_pad,
-            adapter_enabled,
-            lora_ids,
+            expert_map,
         )
-        if expert_map is not None:
-            expert_ids = expert_map[expert_ids]
 
         return sorted_ids, expert_ids, num_tokens_post_pad
 
@@ -378,8 +378,10 @@ class PunicaWrapperGPU(PunicaWrapperBase):
     ):
         """
         Performs a fused forward computation for LoRA of Mixture-of-Experts (MoE) layer.
+
+        Uses combined virtual expert indexing where expert_ids contains:
+            virtual_expert_id = lora_id * num_experts + expert_id
         """
-        (_, _, _, _, lora_ids, _) = self.token_mapping_meta.meta_args(x.size(0))
         fused_moe_lora(
             y,
             x,
@@ -391,7 +393,6 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             num_tokens_post_padded,
             max_lora_rank,
             top_k_num,
-            lora_ids,
             adapter_enabled,
             shrink_config.get("BLOCK_SIZE_M", 64),
             shrink_config.get("BLOCK_SIZE_N", 64),
