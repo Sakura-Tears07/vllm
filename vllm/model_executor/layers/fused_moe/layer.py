@@ -221,8 +221,9 @@ def get_compressed_expert_map(expert_map: torch.Tensor) -> str:
 def maybe_roundup_hidden_size(
     hidden_size: int,
     act_dtype: torch.dtype,
-    quant_config: QuantizationConfig | None,
     moe_parallel_config: FusedMoEParallelConfig,
+    model_type: str | None,
+    is_mxfp4_quant: bool,
     is_lora_enabled: bool,
 ) -> int:
     """
@@ -232,7 +233,6 @@ def maybe_roundup_hidden_size(
     Args:
         hidden_size: Layer hidden-size
         act_dtype: Data type of the layer activations.
-        quant_config: Fused MoE quantization configuration.
         moe_parallel_config: Fused MoE parallelization strategy configuration.
         is_lora_enabled: True if the engine is enabled with LoRA. This
             is used in the case of mxfp4 quantization in selecting the
@@ -251,7 +251,7 @@ def maybe_roundup_hidden_size(
     )
 
     # we are padding globally so EP buffer allocation works
-    if quant_config and quant_config.get_name() == "mxfp4":
+    if model_type is not None and model_type == "gpt_oss" and is_mxfp4_quant:
         from vllm.model_executor.layers.quantization.mxfp4 import (
             Mxfp4Backend,
             get_mxfp4_backend,
@@ -269,6 +269,7 @@ def maybe_roundup_hidden_size(
             or current_mxfp4_backend == Mxfp4Backend.SM100_FI_MXFP4_BF16
         ):
             hidden_size = round_up(hidden_size, 256)
+        return hidden_size
 
     return hidden_size
 
@@ -393,15 +394,6 @@ class FusedMoE(CustomOp):
 
         # Expert mapping used in self.load_weights
         self.expert_mapping = expert_mapping
-
-        # Round up hidden size if needed.
-        hidden_size = maybe_roundup_hidden_size(
-            hidden_size,
-            moe_in_dtype,
-            quant_config,
-            self.moe_parallel_config,
-            is_lora_enabled=self.vllm_config.lora_config is not None,
-        )
 
         # For smuggling this layer into the fused moe custom op
         compilation_config = vllm_config.compilation_config
@@ -544,6 +536,29 @@ class FusedMoE(CustomOp):
         )
         self.routing_method_type: RoutingMethodType = self.router.routing_method_type
 
+        self.model_type = (
+            self.vllm_config.model_config.hf_config.model_type
+            if self.vllm_config.model_config is not None
+            else None
+        )
+
+        # Determine is_mxfp4_quant by inspecting quant_config directly,
+        # without creating quant_method first.
+        # This is used for proper hidden_size rounding before moe_config creation.
+        self.is_mxfp4_quant = self._is_mxfp4_quant(quant_config, prefix)
+
+        # Round up hidden size BEFORE creating moe_config.
+        # This way moe_config is created with the correct hidden_size from the start.
+        hidden_size = maybe_roundup_hidden_size(
+            hidden_size,
+            moe_in_dtype,
+            self.moe_parallel_config,
+            self.model_type,
+            self.is_mxfp4_quant,
+            is_lora_enabled=self.vllm_config.lora_config is not None,
+        )
+        self.hidden_size = hidden_size
+
         self.moe_config: FusedMoEConfig = FusedMoEConfig(
             num_experts=self.global_num_experts,
             experts_per_token=top_k,
@@ -561,6 +576,7 @@ class FusedMoE(CustomOp):
             device=vllm_config.device_config.device,
             routing_method=self.routing_method_type,
         )
+
         if self.use_mori_kernels:
             assert self.rocm_aiter_fmoe_enabled, (
                 "Mori needs to be used with aiter fused_moe for now."
@@ -871,6 +887,44 @@ class FusedMoE(CustomOp):
                     dp_size=get_dp_group().world_size,
                 )
 
+    def _is_mxfp4_quant(
+        self,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> bool:
+        """
+        Determine if mxfp4 quantization will be used by inspecting quant_config
+        directly, WITHOUT needing to instantiate quant_method first.
+        This allows hidden_size rounding to happen before moe_config creation.
+        """
+        if not quant_config:
+            return False
+
+        name = quant_config.get_name()
+        if name == "mxfp4":
+            return True
+
+        if name == "quark":
+            # For Quark, determine if it's OCP MXFP4 by checking config directly
+            from vllm.model_executor.layers.quantization.quark.quark import (
+                QuarkConfig,
+            )
+
+            if isinstance(quant_config, QuarkConfig):
+                layer_quant_config = quant_config._find_matched_config(prefix, self)
+                weight_config = layer_quant_config.get("weight")
+                input_config = layer_quant_config.get("input_tensors")
+
+                if (
+                    quant_config._is_w_ocp_mx_a_x(weight_config, input_config)
+                    and weight_config
+                    and weight_config.get("dtype") == "fp4"
+                    and getattr(torch, "float4_e2m1fn_x2", None) is not None
+                ):
+                    return True
+
+        return False
+
     def _maybe_setup_shared_experts_stream(
         self,
         hidden_states: torch.Tensor,
@@ -918,8 +972,11 @@ class FusedMoE(CustomOp):
         shard_id: str,
         param: torch.nn.Parameter,
         loaded_weight: torch.Tensor,
-        expert_id: int,
+        expert_id: int | None,
     ):
+        assert expert_id is not None, (
+            "expert_id must not be None for per-tensor weight scale loading"
+        )
         param_data = param.data
         # for per tensor weight quantization
         if shard_id in ("w1", "w3"):
@@ -1026,6 +1083,7 @@ class FusedMoE(CustomOp):
             loaded_weight = loaded_weight.narrow(
                 shard_dim, shard_size * tp_rank, shard_size
             )
+
         # Narrow parameter and load.
         # w1, gate_proj: Load into first logical weight of w13.
         if shard_id == "w1":
@@ -1058,8 +1116,14 @@ class FusedMoE(CustomOp):
         expert_data.copy_(loaded_weight)
 
     def _load_single_value(
-        self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, expert_id: int
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        expert_id: int | None,
     ):
+        assert expert_id is not None, (
+            "expert_id must not be None for single value loading"
+        )
         param_data = param.data
 
         # Input scales can be loaded directly and should be equal.
@@ -1134,23 +1198,13 @@ class FusedMoE(CustomOp):
         loaded_weight: torch.Tensor,
         weight_name: str,
         shard_id: str,
-        expert_id: int,
+        expert_id: int | None = None,
         return_success: bool = False,
     ) -> bool | None:
-        if self.quant_config and self.quant_config.get_name() == "mxfp4":
-            # (FIXME) for gpt-oss all experts are combined
-            if "bias" in weight_name:
-                dim1 = loaded_weight.shape[1]
-                param.data[:, :dim1].copy_(loaded_weight)
-            else:
-                dim1 = loaded_weight.shape[1]
-                dim2 = loaded_weight.shape[2]
-                param.data[:, :dim1, :dim2].copy_(loaded_weight)
-            return True if return_success else None
-
         quant_method_name = self.quant_method.__class__.__name__
         global_expert_id = expert_id
-        expert_id = self._map_global_expert_id_to_local_expert_id(global_expert_id)
+        if global_expert_id is not None:
+            expert_id = self._map_global_expert_id_to_local_expert_id(global_expert_id)
 
         use_global_sf = (
             getattr(self.quant_method, "use_global_sf", False)
@@ -1179,8 +1233,46 @@ class FusedMoE(CustomOp):
             else:
                 loaded_weight = loaded_weight
 
-        if shard_id not in ("w1", "w2", "w3"):
-            raise ValueError(f"shard_id must be ['w1','w2','w3'] but got {shard_id}.")
+        if shard_id not in ("w1", "w2", "w3", "w13"):
+            raise ValueError(
+                f"shard_id must be ['w1','w2','w3','w13'] but got {shard_id}."
+            )
+
+        # Special handling for mxfp4/quark pre-sliced weights AND all biases
+        if (
+            self.quant_config is not None
+            and self.model_type == "gpt_oss"
+            and any(
+                self.quant_config.get_name() == quant_name
+                for quant_name in ["mxfp4", "quark"]
+            )
+            and (
+                shard_id == "w13"
+                or ".w13_" in weight_name
+                or ".w2_" in weight_name
+                or expert_id is None
+                or "bias" in weight_name
+            )
+        ):
+            # Copy with dimension-based slicing to handle potential size mismatches
+            # from MXFP4 block alignment
+            if expert_id is None:
+                dim1 = loaded_weight.shape[1]
+                if "bias" in weight_name:
+                    param.data[:, :dim1].copy_(loaded_weight)
+                else:
+                    dim2 = loaded_weight.shape[2]
+                    param.data[:, :dim1, :dim2].copy_(loaded_weight)
+            else:
+                expert_data = param.data[expert_id]
+                dim1 = loaded_weight.shape[0]
+                if "bias" in weight_name:
+                    expert_data.data[:dim1].copy_(loaded_weight)
+                else:
+                    dim2 = loaded_weight.shape[1]
+                    expert_data.data[:dim1, :dim2].copy_(loaded_weight)
+
+            return True if return_success else None
 
         # Fetch the dim to shard the parameter/loaded weight
         # based on the shard id. This will be whatever
