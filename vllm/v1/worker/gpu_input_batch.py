@@ -518,7 +518,6 @@ class InputBatch:
             # False means we don't fill with -inf.
             self.allowed_token_ids_mask_cpu_tensor[req_index].fill_(False)
         self.bad_words_token_ids.pop(req_index, None)
-
         return req_index
 
     def swap_states(self, i1: int, i2: int) -> None:
