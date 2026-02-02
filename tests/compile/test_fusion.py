@@ -42,6 +42,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
     ScaleDesc,
+    create_fp8_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     cutlass_block_fp8_supported,
@@ -115,7 +116,7 @@ class TestModel(torch.nn.Module):
         self,
         hidden_size: int,
         eps: float,
-        force_kernel: FP8ScaledMMLinearKernel | None,
+        force_kernel: type[FP8ScaledMMLinearKernel] | None,
         group_shape: GroupShape,
         use_aiter_fusion: bool = False,
         use_aiter_quant: bool = False,
@@ -135,15 +136,17 @@ class TestModel(torch.nn.Module):
 
         if is_blockwise:
             act_quant_scale_desc = ScaleDesc(torch.float32, False, group_shape)
-            self.activation_quant_key = QuantKey(
-                dtype=FP8_DTYPE, scale=act_quant_scale_desc, symmetric=True
+            self.activation_quant_key = create_fp8_quant_key(
+                static=False, group_shape=group_shape
+            )
+            self.weight_quant_key = create_fp8_quant_key(
+                static=True, group_shape=GroupShape(hidden_size, hidden_size)
             )
             self.fp8_linear_layers = [
                 TestBlockFP8Layer(
                     weight_shape=(hidden_size, hidden_size),
-                    group_shape=group_shape,
-                    cutlass_block_fp8_supported=cutlass_block_fp8_supported(),
-                    use_aiter_and_is_supported=use_aiter_quant,
+                    weight_quant_key=self.activation_quant_key,
+                    activation_quant_key=self.activation_quant_key,
                     transpose_weights=use_aiter_fusion,
                 )
                 for _ in range(3)
@@ -152,7 +155,7 @@ class TestModel(torch.nn.Module):
             self.enable_quant_fp8_custom_op = (
                 False
                 if use_aiter_quant
-                else self.fp8_linear_layers[0].linear_op.input_quant_op.enabled()
+                else self.fp8_linear_layers[0].kernel.input_quant_op.enabled()
             )
 
         else:
