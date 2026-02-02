@@ -10,6 +10,10 @@ import numpy as np
 import torch
 
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kFp8StaticTensorSym,
+)
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImpl,
@@ -584,13 +588,43 @@ class FlashAttentionImpl(AttentionImpl):
                 "Sinks must have the same number of heads as the number of "
                 "heads in the layer"
             )
-
         self.supports_quant_query_input = True
         self.supports_per_head_quant_scales = (
             self.vllm_flash_attn_version >= 3
             if self.vllm_flash_attn_version is not None
             else False
         )
+
+    def fused_output_quant_supported(self, quant_key: QuantKey) -> bool:
+        """
+        Check if fused output quantization is supported.
+
+        For FlashAttention, we support fused output FP8 quantization on:
+        - FlashAttention 3
+        - Hopper GPUs (sm90+)
+        - FP8 static tensor quantization
+        - FP8 KV cache (required for FP8 computation)
+
+        Note: For DCP and cascade attention, quantization is applied after
+        the attention merge step rather than being fused into the kernel.
+        This is transparent to the fusion pass.
+        """
+        from vllm.platforms import current_platform
+
+        # Only FA3 supports fused output quant
+        if self.vllm_flash_attn_version != 3:
+            return False
+
+        # Only Hopper (sm90+) supports this feature
+        if not current_platform.has_device_capability(90):
+            return False
+
+        # Only FP8 static tensor quantization is supported
+        if quant_key != kFp8StaticTensorSym:
+            return False
+
+        # FP8 output requires FP8 computation (FP8 KV cache)
+        return self.kv_cache_dtype.startswith("fp8")
 
     def forward(
         self,
@@ -624,9 +658,11 @@ class FlashAttentionImpl(AttentionImpl):
             "FlashAttention version not detected."
         )
 
-        if output_scale is not None or output_block_scale is not None:
+        # Block scale quantization is not yet supported
+        if output_block_scale is not None:
             raise NotImplementedError(
-                "fused output quantization is not yet supported for FlashAttentionImpl"
+                "fused block_scale output quantization is not yet supported "
+                "for FlashAttentionImpl"
             )
 
         if attn_metadata is None:
@@ -657,6 +693,7 @@ class FlashAttentionImpl(AttentionImpl):
                 output[:num_actual_tokens],
                 attn_metadata,
                 layer,
+                output_scale=output_scale,
             )
 
         # For decoder and cross-attention, use KV cache as before
@@ -696,6 +733,7 @@ class FlashAttentionImpl(AttentionImpl):
                     q_descale=q_descale,
                     k_descale=k_descale,
                     v_descale=v_descale,
+                    output_scale=output_scale,
                 )
                 return output
             else:
@@ -726,6 +764,7 @@ class FlashAttentionImpl(AttentionImpl):
                     v_descale=v_descale,
                     num_splits=attn_metadata.max_num_splits,
                     s_aux=self.sinks,
+                    o_scale=output_scale,
                 )
                 return output
 
@@ -755,6 +794,7 @@ class FlashAttentionImpl(AttentionImpl):
             k_descale=layer._k_scale,
             v_descale=layer._v_scale,
             s_aux=self.sinks,
+            output_scale=output_scale,
         )
         return output
 
@@ -813,6 +853,7 @@ class FlashAttentionImpl(AttentionImpl):
         q_descale: torch.Tensor | None = None,
         k_descale: torch.Tensor | None = None,
         v_descale: torch.Tensor | None = None,
+        output_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert self.vllm_flash_attn_version is not None, (
             "FlashAttention version not detected."
@@ -888,6 +929,16 @@ class FlashAttentionImpl(AttentionImpl):
             query_lse,
         )
 
+        # Apply FP8 output quantization after merging if requested.
+        # DCP attention merges outputs from multiple attention computations,
+        # which requires high-precision arithmetic.
+        # Fused quantization is not supported at the kernel level,
+        # so quantization happens after the merge step.
+        if output_scale is not None:
+            from vllm import _custom_ops as ops
+
+            output[:] = ops.scaled_fp8_quant(output, output_scale)[0]
+
     def _forward_encoder_attention(
         self,
         query: torch.Tensor,
@@ -896,6 +947,7 @@ class FlashAttentionImpl(AttentionImpl):
         output: torch.Tensor,
         attn_metadata: FlashAttentionMetadata,
         layer: torch.nn.Module,
+        output_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass for encoder attention without KV cache.
 
@@ -906,6 +958,7 @@ class FlashAttentionImpl(AttentionImpl):
             output: shape = [num_encoder_tokens, num_heads, head_size]
             attn_metadata: Encoder attention metadata
             layer: The attention layer
+            output_scale: Optional scale for fused FP8 output quantization
         """
         assert self.vllm_flash_attn_version is not None, (
             "FlashAttention version not detected."
@@ -951,6 +1004,7 @@ class FlashAttentionImpl(AttentionImpl):
             k_descale=layer._k_scale.expand(descale_shape),
             v_descale=layer._v_scale.expand(descale_shape),
             num_splits=1 if self.batch_invariant_enabled else 0,
+            o_scale=output_scale,
         )
 
         return output
@@ -1059,6 +1113,7 @@ def cascade_attention(
     k_descale: torch.Tensor | None = None,
     v_descale: torch.Tensor | None = None,
     s_aux: torch.Tensor | None = None,
+    output_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     assert alibi_slopes is None, "Cascade attention does not support ALiBi."
     # TODO: Support sliding window.
@@ -1126,3 +1181,13 @@ def cascade_attention(
 
     # Merge prefix and suffix outputs, and store the result in output.
     merge_attn_states(output, prefix_output, prefix_lse, suffix_output, suffix_lse)
+
+    # Apply FP8 output quantization after merging if requested.
+    # Cascade attention merges prefix and suffix outputs,
+    # which requires high-precision arithmetic.
+    # Fused quantization is not supported at the kernel level,
+    # so quantization happens after the merge step.
+    if output_scale is not None:
+        from vllm import _custom_ops as ops
+
+        output[:] = ops.scaled_fp8_quant(output, output_scale)[0]
