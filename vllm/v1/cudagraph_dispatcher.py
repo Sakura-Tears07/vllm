@@ -62,18 +62,11 @@ class CudagraphDispatcher:
 
     def _compute_bs_to_padded_graph_size(self) -> None:
         """Pre-compute the mapping from batch size to padded graph size."""
-        max_size = self.compilation_config.max_cudagraph_capture_size
+        max_capture_size = self.compilation_config.max_cudagraph_capture_size
         capture_sizes = self.compilation_config.cudagraph_capture_sizes
-        self._bs_to_padded_graph_size: list[int] = [0] * (max_size + 1)
-        for end, start in zip(
-            capture_sizes + [max_size + 1],
-            [0] + capture_sizes,
-        ):
-            for bs in range(start, end):
-                if bs == start:
-                    self._bs_to_padded_graph_size[bs] = start
-                else:
-                    self._bs_to_padded_graph_size[bs] = end
+        self._bs_to_padded_graph_size: list[int] = self._get_padded_size_map(
+            capture_sizes, max_capture_size
+        )
 
         # Validate that compile_sizes won't be changed by padding.
         # Only validate when cudagraphs are actually being used.
@@ -82,7 +75,7 @@ class CudagraphDispatcher:
             and self.cudagraph_mode != CUDAGraphMode.NONE
         ):
             for size in self.compilation_config.compile_sizes:
-                if size <= self.compilation_config.max_cudagraph_capture_size:
+                if size <= max_capture_size:
                     padded = self._bs_to_padded_graph_size[size]
                     if padded != size:
                         raise ValueError(
@@ -92,12 +85,47 @@ class CudagraphDispatcher:
                             "Use values from cudagraph_capture_sizes."
                         )
 
+    def _compute_bs_to_padded_mm_encoder_graph_size(self) -> None:
+        """pre-compute the mapping from batch size to mm_encoder padded graph size."""
+        max_capture_size = self.compilation_config.max_mm_encoder_cudagraph_capture_size
+        capture_sizes = self.compilation_config.mm_encoder_cudagraph_capture_sizes
+
+        self._bs_to_padded_mm_encoder_graph_size: list[int] = self._get_padded_size_map(
+            capture_sizes, max_capture_size
+        )
+
+    def _get_padded_size_map(
+        self, capture_sizes: list[int] | None, max_size: int | None
+    ) -> list[int]:
+        if capture_sizes is None:
+            capture_sizes = []
+        if max_size is None:
+            max_size = 0
+        padded_size_map: list[int] = [0] * (max_size + 1)
+        for end, start in zip(
+            capture_sizes + [max_size + 1],
+            [0] + capture_sizes,
+        ):
+            for bs in range(start, end):
+                if bs == start:
+                    padded_size_map[bs] = start
+                else:
+                    padded_size_map[bs] = end
+        return padded_size_map
+
     def _create_padded_batch_descriptor(
-        self, num_tokens: int, uniform_decode: bool, has_lora: bool
+        self,
+        num_tokens: int,
+        uniform_decode: bool,
+        has_lora: bool,
+        is_mm_encoder: bool = False,
     ) -> BatchDescriptor:
         max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
         uniform_decode_query_len = self.uniform_decode_query_len
-        num_tokens_padded = self._bs_to_padded_graph_size[num_tokens]
+        if is_mm_encoder:
+            num_tokens_padded = self._bs_to_padded_mm_encoder_graph_size[num_tokens]
+        else:
+            num_tokens_padded = self._bs_to_padded_graph_size[num_tokens]
 
         if uniform_decode and self.cudagraph_mode.has_mode(CUDAGraphMode.FULL):
             num_reqs = num_tokens_padded // uniform_decode_query_len
@@ -111,6 +139,7 @@ class CudagraphDispatcher:
             num_reqs=num_reqs,
             uniform=uniform_decode,
             has_lora=has_lora,
+            is_mm_encoder=is_mm_encoder,
         )
 
     def add_cudagraph_key(
@@ -134,6 +163,7 @@ class CudagraphDispatcher:
             return
 
         self._compute_bs_to_padded_graph_size()
+        self._compute_bs_to_padded_mm_encoder_graph_size()
 
         # LoRA activation cases to specialize the cuda graphs on
         if self.vllm_config.lora_config:
@@ -155,6 +185,14 @@ class CudagraphDispatcher:
                     cudagraph_mode.mixed_mode(),
                     self._create_padded_batch_descriptor(
                         bs, False, has_lora
+                    ).relax_for_mixed_batch_cudagraphs(),
+                )
+            # mm_encoder CUDAGraph Entry
+            for patch_len in self.compilation_config.mm_encoder_cudagraph_capture_sizes:
+                self.add_cudagraph_key(
+                    CUDAGraphMode.PIECEWISE,
+                    self._create_padded_batch_descriptor(
+                        patch_len, False, False, is_mm_encoder=True
                     ).relax_for_mixed_batch_cudagraphs(),
                 )
 
@@ -187,6 +225,7 @@ class CudagraphDispatcher:
         uniform_decode: bool = False,
         has_lora: bool = False,
         disable_full: bool = False,
+        is_mm_encoder: bool = False,
     ) -> tuple[CUDAGraphMode, BatchDescriptor]:
         """
         Given conditions(e.g.,batch descriptor and if using piecewise only),
@@ -206,12 +245,22 @@ class CudagraphDispatcher:
         if (
             not self.keys_initialized
             or self.cudagraph_mode == CUDAGraphMode.NONE
-            or num_tokens > self.compilation_config.max_cudagraph_capture_size
+            or (
+                not is_mm_encoder
+                and num_tokens > self.compilation_config.max_cudagraph_capture_size
+            )
+            or (
+                is_mm_encoder
+                and num_tokens
+                > self.compilation_config.max_mm_encoder_cudagraph_capture_size
+            )
         ):
-            return CUDAGraphMode.NONE, BatchDescriptor(num_tokens)
+            return CUDAGraphMode.NONE, BatchDescriptor(
+                num_tokens, is_mm_encoder=is_mm_encoder
+            )
 
         batch_desc = self._create_padded_batch_descriptor(
-            num_tokens, uniform_decode, has_lora
+            num_tokens, uniform_decode, has_lora, is_mm_encoder
         )
         relaxed_batch_desc = batch_desc.relax_for_mixed_batch_cudagraphs()
 
@@ -230,9 +279,13 @@ class CudagraphDispatcher:
             return CUDAGraphMode.PIECEWISE, relaxed_batch_desc
 
         # finally, just return no cudagraphs and a trivial batch descriptor
-        return CUDAGraphMode.NONE, BatchDescriptor(num_tokens)
+        return CUDAGraphMode.NONE, BatchDescriptor(
+            num_tokens, is_mm_encoder=is_mm_encoder
+        )
 
-    def get_capture_descs(self) -> list[tuple[CUDAGraphMode, list[BatchDescriptor]]]:
+    def get_capture_descs(
+        self, is_mm_encoder: bool = False
+    ) -> list[tuple[CUDAGraphMode, list[BatchDescriptor]]]:
         """
         Returns capture descriptors for cudagraph capturing.
 
@@ -250,7 +303,9 @@ class CudagraphDispatcher:
             descs = list(self.cudagraph_keys[mode])
             if descs:
                 # Sort by num_tokens descending (largest first)
-                descs.sort(key=lambda d: d.num_tokens, reverse=True)
-                result.append((mode, descs))
+                filter_descs = [d for d in descs if d.is_mm_encoder == is_mm_encoder]
+                if filter_descs:
+                    filter_descs.sort(key=lambda d: d.num_tokens, reverse=True)
+                    result.append((mode, filter_descs))
 
         return result

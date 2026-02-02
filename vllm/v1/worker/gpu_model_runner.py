@@ -29,6 +29,7 @@ from vllm.config import (
     CUDAGraphMode,
     VllmConfig,
     get_layers_from_vllm_config,
+    set_current_vllm_config,
     update_config,
 )
 from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
@@ -551,6 +552,15 @@ class GPUModelRunner(
         ):
             self.cudagraph_batch_sizes = sorted(
                 self.compilation_config.cudagraph_capture_sizes
+            )
+        # self.mm_encoder_cudagraph_batch_sizes sorts in ascending order.
+        self.mm_encoder_cudagraph_batch_sizes: list[int] | None = None
+        if (
+            self.compilation_config.mm_encoder_cudagraph_capture_sizes
+            and self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        ):
+            self.mm_encoder_cudagraph_batch_sizes = sorted(
+                self.compilation_config.mm_encoder_cudagraph_capture_sizes
             )
 
         # Cache the device properties.
@@ -2420,12 +2430,99 @@ class GPUModelRunner(
                 # 2. A list or tuple (length: num_items) of tensors,
                 # each of shape (feature_size, hidden_size) in case the feature
                 # size is dynamic depending on the input multimodal items.
+                is_vit_dp_mode = (
+                    getattr(
+                        self.model_config.multimodal_config, "mm_encoder_tp_mode", None
+                    )
+                    == "data"
+                    and self.parallel_config.tensor_parallel_size > 1
+                )
+                if not is_vit_dp_mode:
+                    original_num_imgs = -1
+                    padded_num_tokens = -1
 
-                with self.timed_encoder_operation(
-                    should_time, mm_lora_refs, current_item_idx, num_items
-                ):
-                    curr_group_outputs = model.embed_multimodal(**mm_kwargs_group)
+                    # Default values for non-mm_encoder cudagraph case
+                    cudagraph_runtime_mode = CUDAGraphMode.NONE
+                    batch_descriptor = None
+                    if (
+                        self.mm_encoder_cudagraph_batch_sizes
+                        and "pixel_values" in mm_kwargs_group
+                    ):
+                        pixel_values = cast(
+                            torch.Tensor, mm_kwargs_group["pixel_values"]
+                        )
+                        num_tokens = pixel_values.shape[0]
 
+                        # get batch_descriptor from dispatcher
+                        cudagraph_runtime_mode, batch_descriptor = (
+                            self.cudagraph_dispatcher.dispatch(
+                                num_tokens=num_tokens,
+                                uniform_decode=False,
+                                has_lora=False,
+                                disable_full=False,
+                                is_mm_encoder=True,
+                            )
+                        )
+                        padded_num_tokens = batch_descriptor.num_tokens
+
+                        if padded_num_tokens > num_tokens:
+                            padding_amount = padded_num_tokens - num_tokens
+                            padding_tensor = torch.zeros(
+                                (padding_amount, pixel_values.shape[1]),
+                                dtype=pixel_values.dtype,
+                                device=pixel_values.device,
+                            )
+                            mm_kwargs_group["pixel_values"] = torch.cat(
+                                [pixel_values, padding_tensor], dim=0
+                            )
+
+                            # Update image_grid_thw to account for padding
+                            if "image_grid_thw" in mm_kwargs_group:
+                                image_grid_thw = cast(
+                                    torch.Tensor, mm_kwargs_group["image_grid_thw"]
+                                )
+                                original_num_imgs = image_grid_thw.shape[0]
+
+                                # Treat padding as a new virtual image.
+                                # Assuming a fixed patch size where height = merge_size
+                                h_patches, w_patches = self._get_dummy_h_w_patches(
+                                    padding_amount
+                                )
+                                padding_grid_info = torch.tensor(
+                                    [[1, h_patches, w_patches]],
+                                    dtype=image_grid_thw.dtype,
+                                    device=image_grid_thw.device,
+                                )
+                                mm_kwargs_group["image_grid_thw"] = torch.cat(
+                                    [image_grid_thw, padding_grid_info], dim=0
+                                )
+
+                    with (
+                        set_forward_context(
+                            None,
+                            vllm_config=self.vllm_config,
+                            cudagraph_runtime_mode=cudagraph_runtime_mode,
+                            batch_descriptor=batch_descriptor,
+                        ),
+                        self.timed_encoder_operation(
+                            should_time, mm_lora_refs, current_item_idx, num_items
+                        ),
+                    ):
+                        curr_group_outputs = model.embed_multimodal(**mm_kwargs_group)
+                    # Remove the padded items before sanity check
+                    if original_num_imgs != -1:
+                        curr_group_outputs = curr_group_outputs[:original_num_imgs]
+                else:
+                    with (
+                        set_current_vllm_config(self.vllm_config),
+                        self.timed_encoder_operation(
+                            should_time, mm_lora_refs, current_item_idx, num_items
+                        ),
+                    ):
+                        mm_kwargs_group["cudagraph_dispatcher"] = (
+                            self.cudagraph_dispatcher
+                        )
+                        curr_group_outputs = model.embed_multimodal(**mm_kwargs_group)
             sanity_check_mm_encoder_outputs(
                 curr_group_outputs,
                 expected_num_items=num_items,
@@ -4565,6 +4662,43 @@ class GPUModelRunner(
             yield
             inputs_embeds.fill_(0)
 
+    def _get_dummy_h_w_patches(self, patches: int):
+        vision_config = self.model_config.hf_config.vision_config
+        if hasattr(vision_config, "spatial_merge_size"):
+            merge_size = vision_config.spatial_merge_size
+        elif hasattr(vision_config, "merge_kernel_size"):
+            merge_size = vision_config.merge_kernel_size[0]
+        else:
+            merge_size = 1
+
+        assert patches % (merge_size * merge_size) == 0, (
+            "Number of patches must be multiple of merge_size squared"
+        )
+        h_patches = merge_size
+        w_patches = patches // merge_size
+        return h_patches, w_patches
+
+    def _get_dummy_mm_encoder_input(
+        self, num_image_tokens: int, img_feature_dim: int
+    ) -> BatchedTensorInputs:
+        """Dummy data for profiling and precompiling mm_encoder."""
+
+        # The first dimension of pixel_values corresponds
+        # to the total number of patches.
+        pixel_values = torch.zeros(
+            (num_image_tokens, img_feature_dim), dtype=self.dtype, device=self.device
+        )
+
+        h_patches, w_patches = self._get_dummy_h_w_patches(num_image_tokens)
+        image_grid_thw = torch.tensor(
+            [[1, h_patches, w_patches]], dtype=torch.long, device=self.device
+        )
+
+        return {
+            "pixel_values": pixel_values,
+            "image_grid_thw": image_grid_thw,
+        }
+
     def _get_mm_dummy_batch(
         self,
         modality: str,
@@ -5086,7 +5220,52 @@ class GPUModelRunner(
         max_task = max(output_size.items(), key=lambda x: x[1])[0]
         return self._dummy_pooler_run_task(hidden_states, max_task)
 
+    @torch.inference_mode()
+    def _dummy_mm_encoder_run(
+        self,
+        compilation_cases: list[int],
+    ) -> None:
+        self.vllm_config.in_mm_encoder_tracing = True
+        tmp_dummy_mm_inputs = self._get_mm_dummy_batch(
+            "video",
+            1,
+        )
+        img_feature_dim = cast(
+            torch.Tensor, tmp_dummy_mm_inputs["pixel_values_videos"]
+        ).shape[1]
+
+        if is_global_first_rank():
+            compilation_cases = tqdm(
+                compilation_cases,
+                disable=not self.load_config.use_tqdm_on_load,
+                desc="Capturing mm_encoder CUDA graphs (PIECEWISE)",
+            )
+
+        for capture_size in compilation_cases:
+            dummy_mm_inputs = self._get_dummy_mm_encoder_input(
+                capture_size, img_feature_dim
+            )
+            cudagraph_mode, batch_descriptor = self.cudagraph_dispatcher.dispatch(
+                num_tokens=capture_size,
+                uniform_decode=False,
+                has_lora=False,
+                disable_full=False,
+                is_mm_encoder=True,
+            )
+            with (
+                set_forward_context(
+                    None,
+                    self.vllm_config,
+                    num_tokens=capture_size,
+                    cudagraph_runtime_mode=cudagraph_mode,
+                    batch_descriptor=batch_descriptor,
+                ),
+            ):
+                self.model.embed_multimodal(**dummy_mm_inputs)
+        self.vllm_config.in_mm_encoder_tracing = False
+
     def profile_run(self) -> None:
+        self.vllm_config.in_mm_encoder_tracing = True
         # Profile with multimodal encoder & encoder cache.
         if self.supports_mm_inputs:
             mm_config = self.model_config.multimodal_config
@@ -5124,9 +5303,10 @@ class GPUModelRunner(
                     )
 
                     # Run multimodal encoder.
-                    dummy_encoder_outputs = self.model.embed_multimodal(
-                        **batched_dummy_mm_inputs
-                    )
+                    with set_forward_context(None, self.vllm_config):
+                        dummy_encoder_outputs = self.model.embed_multimodal(
+                            **batched_dummy_mm_inputs
+                        )
 
                     sanity_check_mm_encoder_outputs(
                         dummy_encoder_outputs,
@@ -5150,6 +5330,7 @@ class GPUModelRunner(
         del hidden_states, output
         self.encoder_cache.clear()
         gc.collect()
+        self.vllm_config.in_mm_encoder_tracing = False
 
     def capture_model(self) -> int:
         if self.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
@@ -5297,6 +5478,15 @@ class GPUModelRunner(
                 activate_lora=activate_lora,
                 is_graph_capturing=True,
             )
+        if (
+            cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+            and self.supports_mm_inputs
+        ):
+            mm_encoder_capture_sizes = self.mm_encoder_cudagraph_batch_sizes
+            if mm_encoder_capture_sizes:
+                compilation_cases_mm_encoder = list(reversed(mm_encoder_capture_sizes))
+                self._dummy_mm_encoder_run(compilation_cases_mm_encoder)
+
         self.maybe_remove_all_loras(self.lora_config)
 
     def initialize_attn_backend(self, kv_cache_config: KVCacheConfig) -> None:

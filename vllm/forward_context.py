@@ -47,6 +47,10 @@ class BatchDescriptor(NamedTuple):
     """
     Whether this batch has active LoRA adapters.
     """
+    is_mm_encoder: bool = False
+    """
+    mm_encoder Piecewise CUDA Graph Flag
+    """
 
     def relax_for_mixed_batch_cudagraphs(self) -> "BatchDescriptor":
         """
@@ -54,7 +58,11 @@ class BatchDescriptor(NamedTuple):
         with PIECEWISE cudagraphs (or mixed prefill-decode FA cudagraphs).
         """
         return BatchDescriptor(
-            self.num_tokens, num_reqs=None, uniform=False, has_lora=self.has_lora
+            self.num_tokens,
+            num_reqs=None,
+            uniform=False,
+            has_lora=self.has_lora,
+            is_mm_encoder=self.is_mm_encoder,
         )
 
 
@@ -237,6 +245,10 @@ class ForwardContext:
     # into the graph. Otherwise, the moe custom ops will pop a string from this list.
     all_moe_layers: list[str] | None = None
     moe_layer_index: int = 0
+
+    # mm_encoder Multi-Modal Encoder flags used by backend compiler
+    is_first_graph_in_mm_encoder_sequence: bool = True
+    is_last_graph_in_mm_encoder_sequence: bool = True
 
     additional_kwargs: dict[str, Any] = field(default_factory=dict)
 

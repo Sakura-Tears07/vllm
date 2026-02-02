@@ -10,15 +10,22 @@ from typing import Final, Generic, Literal, Protocol, TypeAlias, TypeVar
 import torch
 from transformers import PretrainedConfig
 
-from vllm.config import MultiModalConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CUDAGraphMode,
+    MultiModalConfig,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.forward_context import set_forward_context
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
 
 logger = init_logger(__name__)
 
@@ -387,6 +394,7 @@ def run_dp_sharded_mrope_vision_model(
     grid_thw_list: list[list[int]],
     *,
     rope_type: Literal["rope_3d", "rope_2d"],
+    cudagraph_dispatcher: CudagraphDispatcher | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Run a vision model with data parallelism (DP) sharding.
     The function will shard the input image tensor on the
@@ -462,10 +470,12 @@ def run_dp_sharded_mrope_vision_model(
         embed_dim_reduction_factor = (
             vision_model.merge_kernel_size[0] * vision_model.merge_kernel_size[1]
         )
+        merge_size = vision_model.merge_kernel_size[0]
     else:
         embed_dim_reduction_factor = (
             vision_model.spatial_merge_size * vision_model.spatial_merge_size
         )
+        merge_size = vision_model.spatial_merge_size
 
     # Find the max length across all ranks
     # The output embedding of every DP rank has to be
@@ -474,31 +484,74 @@ def run_dp_sharded_mrope_vision_model(
     max_len_per_rank = max(grouped_pixel_values_len) // embed_dim_reduction_factor
     local_grid_thw_list = [grid_thw_list[i] for i in image_idxs_local]
 
-    # Run the vision model on the local pixel_values_local
-    if rope_type == "rope_2d":
-        if pixel_values_local.shape[0] > 0:
-            image_embeds_local = vision_model(
-                pixel_values_local, torch.tensor(local_grid_thw_list)
-            )
-            if isinstance(image_embeds_local, list):
-                image_embeds_local = torch.cat(image_embeds_local, dim=0)
-        else:
-            out_dim = getattr(vision_model.config, "hidden_size", None)
-            image_embeds_local = torch.empty(
-                (0, embed_dim_reduction_factor, out_dim),
-                device=pixel_values.device,
-                dtype=pixel_values.dtype,
-            )
+    vllm_config = get_current_vllm_config()
+
+    # Context setup
+    if cudagraph_dispatcher is not None:
+        dispatcher = cudagraph_dispatcher
     else:
-        if pixel_values_local.shape[0] > 0:
-            image_embeds_local = vision_model(pixel_values_local, local_grid_thw_list)
-        else:
-            # Handle empty case
-            image_embeds_local = torch.empty(
-                (0, vision_model.out_hidden_size),
-                device=pixel_values.device,
-                dtype=pixel_values.dtype,
+        dispatcher = CudagraphDispatcher(vllm_config)
+    cudagraph_runtime_mode = CUDAGraphMode.NONE
+    batch_descriptor = None
+
+    if (
+        vllm_config
+        and vllm_config.compilation_config.mm_encoder_cudagraph_capture_sizes
+    ):
+        current_input_len = pixel_values_local.shape[0]
+        cudagraph_runtime_mode, batch_descriptor = dispatcher.dispatch(
+            num_tokens=current_input_len,
+            uniform_decode=False,
+            has_lora=False,
+            disable_full=False,
+            is_mm_encoder=True,
+        )
+        target_input_len = batch_descriptor.num_tokens
+
+        # Pad pixel_values_local for CUDA graph if needed
+        if current_input_len < target_input_len:
+            padding_size = target_input_len - current_input_len
+            padding = torch.zeros(
+                (padding_size, pixel_values_local.shape[1]),
+                device=pixel_values_local.device,
+                dtype=pixel_values_local.dtype,
             )
+            pixel_values_local = torch.cat([pixel_values_local, padding], dim=0)
+            local_grid_thw_list.append([1, merge_size, padding_size // merge_size])
+
+    with set_forward_context(
+        None,
+        vllm_config=vllm_config,
+        cudagraph_runtime_mode=cudagraph_runtime_mode,
+        batch_descriptor=batch_descriptor,
+    ):
+        # Run the vision model on the local pixel_values_local
+        if rope_type == "rope_2d":
+            if pixel_values_local.shape[0] > 0:
+                image_embeds_local = vision_model(
+                    pixel_values_local, torch.tensor(local_grid_thw_list)
+                )
+                if isinstance(image_embeds_local, list):
+                    image_embeds_local = torch.cat(image_embeds_local, dim=0)
+            else:
+                out_dim = getattr(vision_model.config, "hidden_size", None)
+                image_embeds_local = torch.empty(
+                    (0, embed_dim_reduction_factor, out_dim),
+                    device=pixel_values.device,
+                    dtype=pixel_values.dtype,
+                )
+        else:
+            if pixel_values_local.shape[0] > 0:
+                image_embeds_local = vision_model(
+                    pixel_values_local, local_grid_thw_list
+                )
+            else:
+                # Handle empty case
+                image_embeds_local = torch.empty(
+                    (0, vision_model.out_hidden_size),
+                    device=pixel_values.device,
+                    dtype=pixel_values.dtype,
+                )
 
     # Pad the output based on max_len_per_rank
     # for tensor_model_parallel_all_gather to work
@@ -522,6 +575,9 @@ def run_dp_sharded_mrope_vision_model(
                 device=image_embeds_local.device,
             )
         image_embeds_local_padded = torch.cat([image_embeds_local, padding], dim=0)
+    # truncate the padded output from CUDA graph execution
+    elif current_len > max_len_per_rank:
+        image_embeds_local_padded = image_embeds_local[:max_len_per_rank]
     else:
         image_embeds_local_padded = image_embeds_local
 
