@@ -106,6 +106,9 @@ class Worker(WorkerBase):
             self.profiler = None
 
         self.use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
+        self.enable_pp_async_send = (
+            not vllm_config.parallel_config.disable_pp_async_send
+        )
 
         if self.use_v2_model_runner:
             logger.info_once("Using V2 Model Runner", scope="global")
@@ -652,6 +655,7 @@ class Worker(WorkerBase):
             output.tensors,
             all_gather_group=get_tp_group(),
             all_gather_tensors=all_gather_tensors,
+            is_async=self.enable_pp_async_send,
         )
 
         return None
